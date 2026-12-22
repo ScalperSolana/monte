@@ -1221,7 +1221,7 @@ mod tests {
 
     /// NEWVENUE is a venue this build has no `SourceExchange` for.
     /// Databento sends only the top of the book. Malformed Pendle symbols
-    /// have no fill model.
+    /// and Phoenix markets have no fill model.
     #[test]
     fn rejects_a_simulator_on_a_venue_it_cannot_queue_on() {
         for instrument in [
@@ -1230,6 +1230,7 @@ mod tests {
             "PYTH.METAL.XAUUSD",
             "PENDLE.143.INVALID",
             "PENDLELOB.143.INVALID",
+            "PHOENIX.SOLUSDCP",
         ] {
             let message = simulation_error(instrument);
             assert!(

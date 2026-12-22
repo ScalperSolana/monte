@@ -101,6 +101,18 @@ fn set(key: &str, value: Option<&str>) {
 pub(crate) async fn serve_json(
     route: impl Fn(&str, &JsonValue) -> (u16, JsonValue) + Send + Sync + 'static,
 ) -> String {
+    serve_json_with_headers(move |target, body| {
+        let (status, body) = route(target, body);
+        (status, String::new(), body)
+    })
+    .await
+}
+
+/// [`serve_json`], with header lines (each ending `\r\n`, such as
+/// `"retry-after: 90\r\n"`) added to each answer after its status.
+pub(crate) async fn serve_json_with_headers(
+    route: impl Fn(&str, &JsonValue) -> (u16, String, JsonValue) + Send + Sync + 'static,
+) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let route = Arc::new(route);
@@ -111,7 +123,7 @@ pub(crate) async fn serve_json(
             tokio::spawn(async move {
                 let mut buffer = Vec::new();
                 while let Some((target, body)) = next_request(&mut stream, &mut buffer).await {
-                    let (status, body) = route(&target, &body);
+                    let (status, headers, body) = route(&target, &body);
                     let reason = reqwest::StatusCode::from_u16(status)
                         .ok()
                         .and_then(|status| status.canonical_reason())
@@ -119,7 +131,7 @@ pub(crate) async fn serve_json(
                     let body = body.to_string();
                     let response = format!(
                         "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\n\
-                         content-length: {}\r\n\r\n{body}",
+                         {headers}content-length: {}\r\n\r\n{body}",
                         body.len()
                     );
                     if stream.write_all(response.as_bytes()).await.is_err() {

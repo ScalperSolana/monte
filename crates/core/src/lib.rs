@@ -469,6 +469,9 @@ mod is_perp_symbol_tests {
             ("KALSHI.KXTRUMP", false),
             ("KALSHI.PERP.BTCUSDP", true),
             ("KALSHI.PERP.XRPUSDP", true),
+            // Phoenix names every market a perp, kBONK included.
+            ("PHOENIX.SOLUSDCP", true),
+            ("PHOENIX.KBONKUSDCP", true),
             ("PENDLE.143.PT_SUSDE_28JAN2027_9BF15C", false),
             ("PENDLE.143.YT_SUSDE_28JAN2027_9BF15P", false),
             ("PENDLELOB.143.PT_SUSDE_28JAN2027_9BF15C", false),

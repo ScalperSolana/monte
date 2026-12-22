@@ -641,6 +641,7 @@ class DeploymentServicesTests(unittest.TestCase):
             ("extended_recorder", {"market": "BTC-USD"}, {"market": ""}),
             ("ondo_recorder", {"market": "BTC-USD.P"}, {"market": ""}),
             ("qfex_recorder", {"symbol": "AAPL-USD"}, {"symbol": ""}),
+            ("phoenix_recorder", {"symbol": "kBONK"}, {"symbol": " SOL"}),
             ("kalshi_recorder", {"category": "event", "ticker": "KXBTC-26DEC31-T100000"}, {"category": "event", "ticker": ""}),
             ("lighter_recorder", {"market_index": 91}, {"market_index": "91"}),
             ("databento_recorder", {"raw_symbol": "SPY"}, {"symbol": "SPY"}),
@@ -1218,6 +1219,81 @@ class DeploymentServicesTests(unittest.TestCase):
                         ],
                     }
                 )
+
+    def test_phoenix_recorder_records_its_markets_in_one_unit(self) -> None:
+        from monte.deployment.cpu_isolation import BUSY_POLL_RECORDERS
+        from monte.deployment.nats_auth import recorder_nats_venue
+
+        # A host's recorders[] entry for Phoenix: the markets as Phoenix
+        # spells them; PHOENIX_WS_URL, PHOENIX_API_URL and
+        # PHOENIX_DATA_SILENCE_SECONDS keep their defaults.
+        phoenix = {
+            "name": "phoenix",
+            "binary": "phoenix_recorder",
+            "instruments": [
+                {"symbol": "SOL"},
+                {"symbol": "BTC"},
+                {"symbol": "ETH"},
+                {"symbol": "ORCA"},
+            ],
+            "extra_env": {"SEGMENT_SECONDS": "900", "AVRO_ZSTD_LEVEL": "19"},
+        }
+        base = {"repo_path": "/srv/monte", "colo": "fal", "market_data_root": "/data/market_data"}
+        config = DeploymentConfig.from_dict({**base, "recorders": [phoenix]})
+        repo_root = Path(__file__).resolve().parents[1]
+        self.assertEqual(validate_deployment(config, repo_root=repo_root), [])
+        self.assertEqual(recorder_nats_venue(config.recorders[0]), "phoenix")
+        self.assertIn("phoenix_recorder", BUSY_POLL_RECORDERS)
+        with TemporaryDirectory() as tmp:
+            generate_deployment(config, tmp)
+            unit = (Path(tmp) / "systemd" / "monte-recorder-phoenix.service").read_text(
+                encoding="utf-8"
+            )
+            for line in (
+                "ExecStart=/srv/monte/target/release/phoenix_recorder",
+                "Environment=MARKET_DATA_ROOT=/data/market_data/fal",
+                "Environment=MARKET_DATA_SEGMENT_SPOOL=/data/monte-segment-spool",
+                "Environment=MARKET_DATA_RECORDED_INSTRUMENTS="
+                "/etc/monte/recorded-instruments/phoenix.json",
+                "Environment=SEGMENT_SECONDS=900",
+                "Restart=always",
+                "KillSignal=SIGINT",
+            ):
+                self.assertIn(f"\n{line}\n", unit)
+            self.assertEqual(
+                json.loads(
+                    (Path(tmp) / "etc" / "recorded-instruments" / "phoenix.json").read_text(
+                        encoding="utf-8"
+                    )
+                ),
+                {"instruments": phoenix["instruments"]},
+            )
+        # Each unit claims phoenix/ under the market data root.
+        split = DeploymentConfig.from_dict(
+            {
+                **base,
+                "recorders": [
+                    {**phoenix, "name": "phoenix-majors", "instruments": [{"symbol": "SOL"}]},
+                    {**phoenix, "name": "phoenix-thin", "instruments": [{"symbol": "ORCA"}]},
+                ],
+            }
+        )
+        errors = validate_deployment(split, repo_root=repo_root)
+        self.assertIn(
+            "phoenix-majors and phoenix-thin both record PHOENIX. "
+            "Combine their instruments in one unit.",
+            errors,
+        )
+        for instruments, message in (
+            (["PHOENIX.SOLUSDCP"], "instrument"),
+            ([{"symbol": "SOL", "coin": "SOL"}], "instrument"),
+            ([{"symbol": "SOL"}, {"symbol": "SOL", "comment": "PHOENIX.SOLUSDCP"}], "listed twice"),
+        ):
+            with self.subTest(instruments=instruments):
+                with self.assertRaisesRegex(ValueError, f"recorder phoenix: .*{message}"):
+                    DeploymentConfig.from_dict(
+                        {**base, "recorders": [{**phoenix, "instruments": instruments}]}
+                    )
 
     def test_config_rejects_recorded_instruments_in_extra_env(self) -> None:
         with self.assertRaisesRegex(ValueError, "set the recorded instruments with instruments"):

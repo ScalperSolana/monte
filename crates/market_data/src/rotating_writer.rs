@@ -110,6 +110,21 @@ impl RotatingAvroWriter {
         Ok(())
     }
 
+    /// Write the open segment's rows through to its file, so a killed
+    /// process keeps them. Rows otherwise wait for a whole block or for the
+    /// segment to close, which on a stream with a row an hour loses every
+    /// row since the segment opened. This reaches the operating system, not
+    /// the disk: it survives the process, not the host.
+    pub(crate) fn flush(&mut self) -> Result<()> {
+        if let Some(current) = self.current.as_mut() {
+            current
+                .writer
+                .flush()
+                .with_context(|| format!("failed to flush {} Avro writer", self.spec.label))?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn close(&mut self) -> Result<()> {
         let now_ns = Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX);
         self.close_current(now_ns)

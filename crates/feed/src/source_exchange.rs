@@ -44,6 +44,10 @@ pub enum SourceExchange {
     Pendle,
     /// Pendle off-chain Limit Order Book (`PT` and `YT`), pulsed Socket.IO snapshots in `accountingAsset`.
     PendleLob,
+    /// Phoenix Perpetuals on Solana: every `l2Book` message is an image of
+    /// the whole book (limit orders and spline liquidity together), and
+    /// `trades` prints each taker order with its side.
+    Phoenix,
     Upbit,
     /// Databento order-by-order subscriptions (`XNAS.DBMBO.*`, `ARCX.DBMBO.*`,
     /// `BATS.DBMBO.*`, `XNYS.DBMBO.*`, `EDGX.DBMBO.*`), carrying the exchange
@@ -104,6 +108,7 @@ impl SourceExchange {
             Some(("SLIPSTREAM", _)) => Self::Slipstream,
             Some(("PENDLE", _)) => Self::Pendle,
             Some(("PENDLELOB", _)) => Self::PendleLob,
+            Some(("PHOENIX", _)) => Self::Phoenix,
             Some(("UPBIT", _)) => Self::Upbit,
             Some((venue, rest)) if is_databento_mbo_instrument(venue, rest) => {
                 Self::DatabentoMbo(venue.to_owned())
@@ -146,6 +151,10 @@ impl SourceExchange {
             | Self::Lighter
             | Self::Okx
             | Self::PendleLob
+            // Phoenix matches on Solana, but its recorder reads the venue's
+            // websocket, stamped in whole seconds and slots, not by a block it
+            // follows: like Hyperliquid, its clock is receive time.
+            | Self::Phoenix
             | Self::Polymarket
             | Self::Qfex
             | Self::HelloTrade
@@ -194,6 +203,7 @@ impl SourceExchange {
             | Self::Slipstream
             | Self::Pendle
             | Self::PendleLob
+            | Self::Phoenix
             | Self::Upbit
             | Self::Other(_) => false,
         }
@@ -204,8 +214,11 @@ impl SourceExchange {
     /// image Hyperliquid sends on every message. A Coinbase ETH-USD book runs
     /// to about 19,500 levels, and a Binance BTCUSDT perp book from the
     /// diff-depth recorder to thousands, and a UNIV3, UNIV4, or SLIPSTREAM
-    /// pool's drawn book to 501 levels a side. See `max_book_depth_bps` in
-    /// `docs/concepts/strategies/README.md`.
+    /// pool's drawn book to 501 levels a side. A Phoenix `l2Book` image is a
+    /// whole book on every message, but a deep one: up to 204 levels a side
+    /// on BTC, reaching 99.8% below and 1,160% above mid, and 569 on GOLD
+    /// (30-minute capture, 2026-12-18), so it is capped too. See
+    /// `max_book_depth_bps` in `docs/concepts/strategies/README.md`.
     ///
     /// A Binance recording from the 20-level partial stream takes the cap too,
     /// but `MIN_RETAINED_LEVELS` never cuts it, so it does nothing there.
@@ -230,7 +243,8 @@ impl SourceExchange {
             | Self::Travix
             | Self::Univ3
             | Self::Univ4
-            | Self::Slipstream => true,
+            | Self::Slipstream
+            | Self::Phoenix => true,
             Self::AftermathPerps
             | Self::Hyperliquid
             | Self::Kalshi
@@ -259,8 +273,8 @@ impl SourceExchange {
     /// comes.
     ///
     /// This asks what the feed can count on arriving, not who sends it or how
-    /// it is tagged: Hyperliquid, HelloTrade, Ondo, PENDLELOB, QFEX, and Upbit send a whole book as
-    /// every book message, Binance's diff-depth recorder, Bitget's recorder,
+    /// it is tagged: Hyperliquid, HelloTrade, Ondo, PENDLELOB, Phoenix, QFEX, and Upbit send a whole
+    /// book as every book message, Binance's diff-depth recorder, Bitget's recorder,
     /// CDC's book recorder, Extended's recorder (1-minute merged-book snapshots),
     /// Gate's OBU recorder, KuCoin's OBU recorder, the Kraken
     /// recorder, Polymarket's recorder, and the Travix recorder archive an image
@@ -302,6 +316,11 @@ impl SourceExchange {
             | Self::Kuru2
             | Self::Pendle
             | Self::PendleLob
+            // Phoenix: every `l2Book` image of a 30-minute capture was the whole
+            // book (stable level counts, levels missing rather than zeroed), and
+            // after each of 5 reconnects the first message was a whole image
+            // 177-620 ms after subscribing (2026-12-18).
+            | Self::Phoenix
             | Self::Polymarket
             | Self::Qfex
             | Self::Crystal
@@ -337,6 +356,15 @@ impl SourceExchange {
             | Self::Okx
             | Self::Ondo
             | Self::Qfex => true,
+            // Phoenix: all 210 trades of a 30-minute SOL, BTC, ETH and ORCA
+            // capture (2026-12-18) arrived before the first `l2Book` image at or
+            // past their (slot, slotIndex), by 324-455 ms at the median, and the
+            // next image showed less taker-side touch liquidity for 165 of them.
+            // Replayed from a 90-minute recording, the image before each of its
+            // 572 trades was older than the trade, so no trade is taken off an
+            // image that already shows it. A trade's price is the VWAP of its
+            // fills, so a multi-fill trade can print between ticks.
+            Self::Phoenix => true,
             // ATLAS uses sequence-gated cleaning (`trades_lead_the_book_by_sequence`);
             // Based and Kalshi are not measured yet.
             Self::AftermathPerps

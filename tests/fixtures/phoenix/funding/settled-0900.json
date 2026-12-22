@@ -1,0 +1,36 @@
+{
+ "overview": {
+  "BTC": {
+   "timestamp": 1797584400,
+   "fundingAmountPerUnit": "0.560000000000",
+   "markPrice": "44698.000000000000",
+   "fundingRate": "0.125285247662"
+  },
+  "ETH": {
+   "timestamp": 1797584400,
+   "fundingAmountPerUnit": "0.018000000000",
+   "markPrice": "1433.200000000000",
+   "fundingRate": "0.125593078426"
+  },
+  "SOL": {
+   "timestamp": 1797584400,
+   "fundingAmountPerUnit": "0.000700000000",
+   "markPrice": "55.390000000000",
+   "fundingRate": "0.126376602275"
+  }
+ },
+ "rates": {
+  "SOL": {
+   "timestamp": 1797584400,
+   "fundingRatePercentage": "0.001264"
+  },
+  "BTC": {
+   "timestamp": 1797584400,
+   "fundingRatePercentage": "0.001253"
+  },
+  "ETH": {
+   "timestamp": 1797584400,
+   "fundingRatePercentage": "0.001256"
+  }
+ }
+}

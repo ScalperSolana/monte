@@ -1,0 +1,271 @@
+[
+ {
+  "symbol": "ORCA",
+  "assetId": 96,
+  "marketStatus": "active",
+  "metadata": {
+   "earningsDates": [],
+   "earningsDatesV2": [],
+   "name": "Orca",
+   "description": "Orca is an automated market maker on Solana, live since 2021, known for its concentrated-liquidity Whirlpools. ORCA is its governance token.",
+   "assetClass": "crypto",
+   "logoUri": "https://phoenixcdn.trade/logos/ORCA/3d30cd117c4714f653ce1e226401fc6c3736907b6950d1a0bcea0768ec5bc03b.svg",
+   "coinGeckoId": "orca",
+   "coinMarketCapId": 11165,
+   "tokensXyzAssetId": null,
+   "displayColor": "#FECB3E",
+   "circulatingSupply": 60798739.180179
+  },
+  "marketPubkey": "Cm5wBBtANNaMVjujv7pvzFnKNSDeqeQ5DfnnjnuehX62",
+  "splinePubkey": "2rueSrdyKJVS6LtYswNSFF7XpREqKrPQNeCVQk3xQ8WB",
+  "tickSize": 10,
+  "baseLotsDecimals": 1,
+  "takerFee": 0.00035,
+  "makerFee": 5e-05,
+  "leverageTiers": [
+   {
+    "maxLeverage": 5.0,
+    "maxSizeBaseLots": 4950500,
+    "limitOrderRiskFactor": 100.0,
+    "limitOrderRiskFactorBps": 10000
+   },
+   {
+    "maxLeverage": 1.0,
+    "maxSizeBaseLots": 4950510,
+    "limitOrderRiskFactor": 100.0,
+    "limitOrderRiskFactorBps": 10000
+   },
+   {
+    "maxLeverage": 1.0,
+    "maxSizeBaseLots": 4950520,
+    "limitOrderRiskFactor": 100.0,
+    "limitOrderRiskFactorBps": 10000
+   },
+   {
+    "maxLeverage": 1.0,
+    "maxSizeBaseLots": 4950530,
+    "limitOrderRiskFactor": 100.0,
+    "limitOrderRiskFactorBps": 10000
+   }
+  ],
+  "riskFactors": {
+   "maintenance": 50.0,
+   "maintenanceBps": 5000,
+   "backstop": 20.0,
+   "backstopBps": 2000,
+   "highRisk": 10.0,
+   "highRiskBps": 1000,
+   "upnl": 100.0,
+   "upnlBps": 10000,
+   "upnlForWithdrawals": 1.0,
+   "upnlForWithdrawalsBps": 100,
+   "cancelOrder": 75.0,
+   "cancelOrderBps": 7500
+  },
+  "fundingIntervalSeconds": 3600,
+  "fundingPeriodSeconds": 28800,
+  "maxFundingRatePerInterval": 212,
+  "maxFundingRatePerIntervalPercentage": 0.22171093913407233,
+  "openInterestCapBaseLots": "4950500",
+  "maxLiquidationSizeBaseLots": "495100",
+  "isolatedOnly": false,
+  "statsSnapshot": {
+   "slot": 482886330,
+   "slotIndex": 171,
+   "openInterestBaseLots": "590645",
+   "fundingStartIntervalTimestamp": "1797570000",
+   "cumulativeFundingRate": "-11024"
+  }
+ },
+ {
+  "symbol": "GOLD",
+  "assetId": 65556,
+  "marketStatus": "active",
+  "commodityMetadata": {
+   "isCommodity": true,
+   "isReopen": false,
+   "isAfterHours": false,
+   "status": "active",
+   "afterHoursRadius": {
+    "value": 0,
+    "decimals": 3,
+    "ui": "0.000"
+   }
+  },
+  "metadata": {
+   "earningsDates": [],
+   "earningsDatesV2": [],
+   "name": "Gold",
+   "description": "GOLD tracks the spot price of gold (XAU/USD), quoted in USD per troy ounce.",
+   "searchAliases": [
+    "XAU"
+   ],
+   "assetClass": "commodities",
+   "logoUri": "https://phoenixcdn.trade/logos/GOLD/f745ce39bc4dac585e4b10077ff7c54e2f8192c0aa21b244e6122def06f9fe7e.svg",
+   "coinGeckoId": "tether-gold",
+   "coinMarketCapId": 39344,
+   "tokensXyzAssetId": null,
+   "calendar": {
+    "id": "cme_commodities",
+    "description": "cme_commodities",
+    "calendarUri": "https://phoenixcdn.trade/calendars/cme_commodities.json",
+    "contentSha256": "8ae2de7be9ecf3fdecc3f8e0fde6f8cfb5c7accf49768d64e29f26cb2c902288",
+    "nextMarketTransitionUtc": "2026-12-18T22:00:00Z"
+   },
+   "displayColor": "#D4AF37",
+   "circulatingSupply": null
+  },
+  "marketPubkey": "7B7hDscDNBGFpNGypFygoiANCpdM3JR2PY3JbvPvQtmk",
+  "splinePubkey": "4Xf7mkyTyWfiWnRo4oHjfwopSF46aLk8XciWotfG8voB",
+  "tickSize": 100,
+  "baseLotsDecimals": 3,
+  "takerFee": 0.00035,
+  "makerFee": 5e-05,
+  "leverageTiers": [
+   {
+    "maxLeverage": 25.0,
+    "maxSizeBaseLots": 696379,
+    "limitOrderRiskFactor": 100.0,
+    "limitOrderRiskFactorBps": 10000
+   },
+   {
+    "maxLeverage": 1.0,
+    "maxSizeBaseLots": 696380,
+    "limitOrderRiskFactor": 100.0,
+    "limitOrderRiskFactorBps": 10000
+   },
+   {
+    "maxLeverage": 1.0,
+    "maxSizeBaseLots": 696381,
+    "limitOrderRiskFactor": 100.0,
+    "limitOrderRiskFactorBps": 10000
+   },
+   {
+    "maxLeverage": 1.0,
+    "maxSizeBaseLots": 696382,
+    "limitOrderRiskFactor": 100.0,
+    "limitOrderRiskFactorBps": 10000
+   }
+  ],
+  "riskFactors": {
+   "maintenance": 50.0,
+   "maintenanceBps": 5000,
+   "backstop": 20.0,
+   "backstopBps": 2000,
+   "highRisk": 10.0,
+   "highRiskBps": 1000,
+   "upnl": 100.0,
+   "upnlBps": 10000,
+   "upnlForWithdrawals": 0.0,
+   "upnlForWithdrawalsBps": 0,
+   "cancelOrder": 75.0,
+   "cancelOrderBps": 7500
+  },
+  "fundingIntervalSeconds": 3600,
+  "fundingPeriodSeconds": 28800,
+  "maxFundingRatePerInterval": 8729,
+  "maxFundingRatePerIntervalPercentage": 0.23736233854520736,
+  "openInterestCapBaseLots": "696379",
+  "maxLiquidationSizeBaseLots": "20000",
+  "isolatedOnly": true,
+  "statsSnapshot": {
+   "slot": 482886330,
+   "slotIndex": 171,
+   "openInterestBaseLots": "14564",
+   "fundingStartIntervalTimestamp": "1797570000",
+   "cumulativeFundingRate": "274253"
+  }
+ },
+ {
+  "symbol": "EURUSD",
+  "assetId": 65641,
+  "marketStatus": "active",
+  "commodityMetadata": {
+   "isCommodity": true,
+   "isReopen": false,
+   "isAfterHours": false,
+   "status": "active",
+   "afterHoursRadius": {
+    "value": 0,
+    "decimals": 5,
+    "ui": "0.00000"
+   }
+  },
+  "metadata": {
+   "earningsDates": [],
+   "earningsDatesV2": [],
+   "name": "Euro",
+   "description": "EURUSD tracks the spot exchange rate of the euro against the US dollar, quoted in US dollars per euro.",
+   "classifications": [
+    "fx"
+   ],
+   "assetClass": null,
+   "logoUri": "https://phoenixcdn.trade/logos/EURUSD/2cfeb8b06325ac8a808848fecba65fed8cc946afe543b49edc87b444c9ce17da.svg",
+   "coinGeckoId": null,
+   "coinMarketCapId": null,
+   "tokensXyzAssetId": null,
+   "displayColor": null,
+   "circulatingSupply": null
+  },
+  "marketPubkey": "4Wt8wEQ1Th77qQfSjzq81xMTZcqwDpefompfhg7rZHpg",
+  "splinePubkey": "HyXSUMg1mG4n8UGGg4x2FJAQYPpTpNtQJGELy83peyic",
+  "tickSize": 1,
+  "baseLotsDecimals": 1,
+  "takerFee": 3.5e-05,
+  "makerFee": 5e-06,
+  "leverageTiers": [
+   {
+    "maxLeverage": 100.0,
+    "maxSizeBaseLots": 232629552,
+    "limitOrderRiskFactor": 100.0,
+    "limitOrderRiskFactorBps": 10000
+   },
+   {
+    "maxLeverage": 1.0,
+    "maxSizeBaseLots": 232629553,
+    "limitOrderRiskFactor": 100.0,
+    "limitOrderRiskFactorBps": 10000
+   },
+   {
+    "maxLeverage": 1.0,
+    "maxSizeBaseLots": 232629554,
+    "limitOrderRiskFactor": 100.0,
+    "limitOrderRiskFactorBps": 10000
+   },
+   {
+    "maxLeverage": 1.0,
+    "maxSizeBaseLots": 232629555,
+    "limitOrderRiskFactor": 100.0,
+    "limitOrderRiskFactorBps": 10000
+   }
+  ],
+  "riskFactors": {
+   "maintenance": 50.0,
+   "maintenanceBps": 5000,
+   "backstop": 20.0,
+   "backstopBps": 2000,
+   "highRisk": 10.0,
+   "highRiskBps": 1000,
+   "upnl": 100.0,
+   "upnlBps": 10000,
+   "upnlForWithdrawals": 0.0,
+   "upnlForWithdrawalsBps": 0,
+   "cancelOrder": 75.0,
+   "cancelOrderBps": 7500
+  },
+  "fundingIntervalSeconds": 3600,
+  "fundingPeriodSeconds": 28800,
+  "maxFundingRatePerInterval": 260,
+  "maxFundingRatePerIntervalPercentage": 0.2422006725726369,
+  "openInterestCapBaseLots": "232629552",
+  "maxLiquidationSizeBaseLots": "4477300",
+  "isolatedOnly": false,
+  "statsSnapshot": {
+   "slot": 482886330,
+   "slotIndex": 171,
+   "openInterestBaseLots": "189510864",
+   "fundingStartIntervalTimestamp": "1797570000",
+   "cumulativeFundingRate": "1011"
+  }
+ }
+]

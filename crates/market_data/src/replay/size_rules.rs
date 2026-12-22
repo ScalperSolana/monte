@@ -38,7 +38,8 @@ pub struct RecordedSizeRules {
 /// - ATLAS: its lot size, minimum order size, and minimum order notional;
 /// - Lighter: its size decimals, and, from definition schema 2, its minimum
 ///   quantity and minimum order value;
-/// - QFEX: its `quantity_step` and `min_quantity`.
+/// - QFEX: its `quantity_step` and `min_quantity`;
+/// - Phoenix: its `quantity_step` (one base lot).
 ///
 /// A limit a venue's older segments were recorded without is absent.
 pub fn recorded_size_rules(
@@ -155,6 +156,7 @@ fn recorded(market_data_root: &Path, instrument: &str) -> Result<Option<Recorded
         "BYBIT" => ("bybit/spot/events", bybit_rules),
         "COINBASE" => ("coinbase/events", coinbase_rules),
         "ONDO" => ("ondo/perp/events", quantity_step_rules),
+        "PHOENIX" => ("phoenix/events", phoenix_rules),
         "QFEX" => ("qfex/events", quantity_step_rules),
         "TRAVIX" => ("travix/events", quantity_step_rules),
         "EDGEX" => ("edgex/perp/events", step_and_minimum_rules),
@@ -260,6 +262,24 @@ fn hellotrade_rules(definition: &Value) -> Result<RecordedSizeRules> {
         size_units,
         min_notional: None,
         min_quantity: decimal_field(definition, "min_quantity")?,
+    })
+}
+
+/// Whole base lots of `quantity_step` (`10^-base_lots_decimals`, decimal
+/// text). A lot of more than one unit (kBONK's 100) uses fractional
+/// `size_units = 1.0 / step`, which [`units_per_step`] alone does not give:
+/// Phoenix order entry, when it is added, must size by this same rule.
+/// Phoenix's market definition names no minimum order size or value.
+fn phoenix_rules(definition: &Value) -> Result<RecordedSizeRules> {
+    let step = decimal_field(definition, "quantity_step")?.context("has no quantity_step")?;
+    anyhow::ensure!(
+        step.is_finite() && step > 0.0,
+        "quantity_step {step} is not a positive finite number"
+    );
+    Ok(RecordedSizeRules {
+        size_units: Some(units_per_step(step).unwrap_or(1.0 / step)),
+        min_notional: None,
+        min_quantity: None,
     })
 }
 
@@ -523,7 +543,10 @@ fn decimal_field(definition: &Value, field: &str) -> Result<Option<f64>> {
 /// `1 / step` when it is a whole number, as `100_000_000` for 0.00000001:
 /// the `size_units` of a size grid of `step`. `None` for a step no
 /// `size_units` can express, such as 0.3 or 10. Live trading reads a venue's
-/// step through this too, so the two size by the same grid.
+/// step through this too. A caller that falls back to `1.0 / step` for a
+/// step above one (Phoenix's kBONK lot of 100 gives `size_units` 0.01 in
+/// simulation) must make its live order entry, when it has one, size by the
+/// same fallback, since this returns `None` for that step.
 pub fn units_per_step(step: f64) -> Option<f64> {
     let units = 1.0 / step;
     let whole = units.round();
@@ -626,6 +649,51 @@ mod tests {
                 min_quantity: Some(0.01),
             })
         );
+        // SOL's base lot is 0.01 SOL, BTC's 0.0001 BTC, ETH's 0.001 ETH.
+        for (instrument, size_units) in [
+            ("PHOENIX.SOLUSDCP", 100.0),
+            ("PHOENIX.BTCUSDCP", 10_000.0),
+            ("PHOENIX.ETHUSDCP", 1_000.0),
+        ] {
+            assert_eq!(
+                recorded_size_rules(&root, instrument).unwrap(),
+                Some(RecordedSizeRules {
+                    size_units: Some(size_units),
+                    min_notional: None,
+                    min_quantity: None,
+                }),
+                "{instrument}"
+            );
+        }
+        assert_eq!(
+            recorded_base_asset(&root, "PHOENIX.SOLUSDCP")
+                .unwrap()
+                .as_deref(),
+            Some("SOL")
+        );
+        assert_eq!(
+            recorded_size_rules(&root, "PHOENIX.ORCAUSDCP").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_phoenix_definition_gives_its_base_lot() {
+        // ORCA: base lot decimals 1; kBONK: -2, a lot of 100 kBONK.
+        for (step, size_units) in [("0.1", 10.0), ("0.0001", 10_000.0), ("100", 0.01)] {
+            assert_eq!(
+                phoenix_rules(&json!({"quantity_step": step, "price_tick": "0.0001"})).unwrap(),
+                RecordedSizeRules {
+                    size_units: Some(size_units),
+                    min_notional: None,
+                    min_quantity: None,
+                },
+                "{step}"
+            );
+        }
+        assert!(phoenix_rules(&json!({"price_tick": "0.01"})).is_err());
+        assert!(phoenix_rules(&json!({"quantity_step": "0"})).is_err());
+        assert!(phoenix_rules(&json!({"quantity_step": "-0.01"})).is_err());
     }
 
     #[test]

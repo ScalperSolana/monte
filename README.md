@@ -79,6 +79,7 @@ See [System Overview](docs/architecture/overview.md) for the full packet lifecyc
 | **OKX** | [✓](docs/venues/market-data/okx.md) | [✓](docs/venues/order-entry/okx.md) | Off-chain | Spot, perpetual | Levels |
 | **Pendle V2 AMM (PENDLE)** | [✓](docs/venues/market-data/pendle.md) | | Monad | PT, YT (AMM) | Levels (from pool) |
 | **Pendle LOB** | [✓](docs/venues/market-data/pendle-lob.md) | | Off-chain (Ethereum, Monad, HyperEVM, Base, Arbitrum One) | PT, YT (limit book) | Levels (images) |
+| **Phoenix Perpetuals** | [✓](docs/venues/market-data/phoenix.md) | | Solana | Perpetual | Levels (images) |
 | **Polymarket** | [✓](docs/venues/market-data/polymarket.md) | [✓](docs/venues/order-entry/polymarket.md) | Polygon | Prediction market | Levels |
 | **QFEX** | [✓](docs/venues/market-data/qfex.md) | [✓](docs/venues/order-entry/qfex.md) | Off-chain | Perpetual | Levels |
 | **Travix** | [✓](docs/venues/market-data/travix.md) | [✓](docs/venues/order-entry/travix.md) | Off-chain (Monad) | Perpetual | Levels |

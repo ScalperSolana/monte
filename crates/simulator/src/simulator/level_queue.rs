@@ -150,6 +150,7 @@ impl QueueModel {
             .map(Self::PendleLob),
             // Slipstream has dynamic fees, while Clmm assumes a static rate.
             SourceExchange::Slipstream
+            | SourceExchange::Phoenix
             | SourceExchange::DatabentoMbo(_)
             | SourceExchange::Other(_) => None,
         }

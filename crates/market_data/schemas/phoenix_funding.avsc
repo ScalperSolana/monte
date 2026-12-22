@@ -1,0 +1,143 @@
+{
+  "type": "record",
+  "name": "FundingRow",
+  "namespace": "trade.phoenix.funding.v1",
+  "doc": "Phoenix Perpetuals hourly funding row stored in an Avro Object Container File, one file set per market under phoenix/funding/. Funding is recorded as the market's cumulative funding counter (signed quote lots per base lot), read from marketStatsV2 cumulativeFundingQuoteLotsPerBaseLot and from the REST market view's statsSnapshot. For an hour whose counter stepped by step, the balance of a position of b base lots (positive for a long, negative for a short) changes by -(step x b) quote lots: a long pays when the step is positive. Every number is an integer or the received decimal text; nothing is parsed through a float. Rows are in receive order. Payments come only from socket rows: CumulativeStep rows, and SegmentSeed rows written from a marketStatsV2 frame (chainContinues set; in files written before chainContinues existed, slot above 0, since a seed written from an anchor has slot 0). Two consecutive socket rows are joined when the later one is a CumulativeStep whose previousCumulative is the earlier one's counter, or a SegmentSeed whose chainContinues is true and whose counter is the earlier one's. A joined CumulativeStep is an observed payment, with its settlement mark. Any other pair spans a gap (a restart, an unreadable frame, a conflicting entry, a stall of over 30 s between a market's frames, or a file written before chainContinues existed): its counter change, zero or not, is the gap's total, and no single interval takes it. IntervalAnchor rows and seeds written from an anchor (slot 0) never make a payment: REST may lag or lead the socket by seconds around a step. Anchors only identify intervals. An observed payment's interval is the fundingStartIntervalTimestamp of the first IntervalAnchor that shows the payment's new counter with an interval start no earlier than the latest one an anchor before the payment showed with its old counter; that anchor usually follows the payment, and comes before it when REST led the socket. Every interval an anchor names is then unsupported (an anchor naming it gave a fundingIntervalSeconds other than 3600, or none: the hourly reading does not apply), observed (it took a payment), a confirmed zero (it took none, and joined socket rows run from before its start to at least 60 s after both its start and the first anchor naming it), or unknown (anything else: an interval inside a gap, or one with no socket rows around it). A gap's intervals are every hour from the socket row before it to the one after it, whether an anchor named it or not (a recorder that was down fetched no anchors), and each is unknown. An interval is never a zero for want of a payment alone.",
+  "fields": [
+    {
+      "name": "rowKind",
+      "type": {
+        "type": "enum",
+        "name": "RowKind",
+        "symbols": ["Reserved0", "SegmentSeed", "CumulativeStep", "IntervalAnchor", "Projection"]
+      },
+      "doc": "Why the row exists. SegmentSeed=1: the counter as it stood when the segment began (the last marketStatsV2 frame's, or the first frame's at startup), written with the segment's first marketStatsV2 frame; at startup an IntervalAnchor may come before it. Also written, with the frame's own counter and no CumulativeStep, by the first frame after the chain broke (a frame that could not be read, or one more than 30 s after the market's last), so a change across the break is a gap; chainContinues tells the two seeds apart. When an IntervalAnchor is a segment's first row while a counter is known, the seed is written with it from the last frame's counter, with slot 0, slotIndex 0 and a null venueTimestampNs. CumulativeStep=2: a marketStatsV2 frame whose counter differs from the previous frame's on the same connection. IntervalAnchor=3: a REST statsSnapshot, which names the funding interval the counter belongs to. Projection=4 is reserved for Phoenix's float forecast and is never written. Reserved0 is invalid."
+    },
+    {
+      "name": "receivedTimestampNs",
+      "type": "long",
+      "doc": "Local receive time in Unix epoch nanoseconds: the socket read of the marketStatsV2 frame, or for an IntervalAnchor when the recorder took the REST response."
+    },
+    {
+      "name": "venueTimestampNs",
+      "type": ["null", "long"],
+      "default": null,
+      "doc": "The marketStatsV2 entry's timestamp (whole Unix seconds) in nanoseconds; null on IntervalAnchor rows and on a seed written from an anchor."
+    },
+    {
+      "name": "slot",
+      "type": ["null", "long"],
+      "default": null,
+      "doc": "The marketStatsV2 frame's slot, or the statsSnapshot's slot; 0 on a seed written from an anchor. Null on a socket row whose frame gave no slot (Phoenix's SDK marks it optional; never seen). Files written before it could be null hold a plain long, which reads as the non-null branch."
+    },
+    {
+      "name": "slotIndex",
+      "type": ["null", "int"],
+      "default": null,
+      "doc": "The marketStatsV2 frame's slotIndex, or the statsSnapshot's slotIndex; 0 on a seed written from an anchor, where 0 is otherwise a valid index. Null on a socket row whose frame gave no slotIndex (Phoenix's SDK marks it optional; never seen). Files written before it could be null hold a plain int, which reads as the non-null branch."
+    },
+    {
+      "name": "symbol",
+      "type": "string",
+      "doc": "Phoenix's market symbol, for example SOL."
+    },
+    {
+      "name": "cumulativeFundingQuoteLotsPerBaseLot",
+      "type": "long",
+      "doc": "The cumulative funding counter after the row, signed quote lots per base lot, parsed from its decimal-integer text."
+    },
+    {
+      "name": "previousCumulative",
+      "type": ["null", "long"],
+      "default": null,
+      "doc": "CumulativeStep only: the counter of the frame before the step."
+    },
+    {
+      "name": "stepQuoteLotsPerBaseLot",
+      "type": ["null", "long"],
+      "default": null,
+      "doc": "CumulativeStep only: cumulativeFundingQuoteLotsPerBaseLot - previousCumulative."
+    },
+    {
+      "name": "fundingStartIntervalTimestamp",
+      "type": ["null", "long"],
+      "default": null,
+      "doc": "Unix seconds. On an IntervalAnchor, the statsSnapshot's fundingStartIntervalTimestamp: the start of the interval now accruing, which is the settlement time of the last step. Null on CumulativeStep rows: whether REST had moved it by the step's frame is a race, so the anchors name a step's hour. On a SegmentSeed, the last anchor's value known when the row was written, for information only, or null before the first anchor."
+    },
+    {
+      "name": "settlementMarkPrice",
+      "type": ["null", "string"],
+      "default": null,
+      "doc": "CumulativeStep only: the markPrice text of the last marketStatsV2 frame before the step, the mark Phoenix settled the hour at. Null when that frame arrived more than 5 s before the step frame (a stall), or when its mark is off the market's tick."
+    },
+    {
+      "name": "settlementMarkPriceTicks",
+      "type": ["null", "long"],
+      "default": null,
+      "doc": "settlementMarkPrice in whole ticks of tickSize quote lots per base lot. The hourly rate is stepQuoteLotsPerBaseLot / (settlementMarkPriceTicks x tickSize); Phoenix's published percentage is that ratio x 100 rounded to 6 decimals."
+    },
+    {
+      "name": "settlementMarkPriceSlot",
+      "type": ["null", "long"],
+      "default": null,
+      "doc": "The markPriceSlot of the frame settlementMarkPrice came from."
+    },
+    {
+      "name": "markPriceAfter",
+      "type": ["null", "string"],
+      "default": null,
+      "doc": "CumulativeStep only: the markPrice text of the step frame itself, for audit."
+    },
+    {
+      "name": "oraclePrice",
+      "type": ["null", "string"],
+      "default": null,
+      "doc": "CumulativeStep only: the oraclePrice text of the frame before the step."
+    },
+    {
+      "name": "currentFundingRate",
+      "type": ["null", "string"],
+      "default": null,
+      "doc": "Reserved for Projection rows: Phoenix's forecast as its received number text. Always null."
+    },
+    {
+      "name": "tickSize",
+      "type": "long",
+      "doc": "Quote lots per base lot in one price tick, from the market definition."
+    },
+    {
+      "name": "baseLotsDecimals",
+      "type": "int",
+      "doc": "A base lot is 10^-baseLotsDecimals base units. A step is step x 10^baseLotsDecimals / 10^quoteLotDecimals USDC per base unit."
+    },
+    {
+      "name": "quoteLotDecimals",
+      "type": "int",
+      "doc": "A quote lot is 10^-quoteLotDecimals USDC (6)."
+    },
+    {
+      "name": "fundingIntervalSeconds",
+      "type": ["null", "int"],
+      "default": null,
+      "doc": "The market's funding interval in seconds (3600), from the latest REST anchor; null before the first. The recorder fetches anchors on the hour, so an interval named by an anchor with any other value (or null) is unsupported."
+    },
+    {
+      "name": "fundingPeriodSeconds",
+      "type": ["null", "int"],
+      "default": null,
+      "doc": "The market's funding period in seconds (28800), from the latest REST anchor; null before the first."
+    },
+    {
+      "name": "maxFundingRatePerInterval",
+      "type": ["null", "long"],
+      "default": null,
+      "doc": "Phoenix's cap on one step, quote lots per base lot per interval, from the latest REST anchor; null before the first."
+    },
+    {
+      "name": "chainContinues",
+      "type": ["null", "boolean"],
+      "default": null,
+      "doc": "Socket rows only (a CumulativeStep, or a SegmentSeed written from a marketStatsV2 frame). True when the market's frame before this one came on the same connection at most 30 s earlier, with no unreadable frame, conflicting entry or refused step between them: the socket saw every counter change since the socket row before. Always true on a CumulativeStep, and on a seed written at a segment rotation. False on the first frame after a connect and on the seed written after a break in the chain. Null on IntervalAnchor rows and on seeds written from an anchor (slot 0), and in files written before this field existed, where continuity is unknown."
+    }
+  ]
+}

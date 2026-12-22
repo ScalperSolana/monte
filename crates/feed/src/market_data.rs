@@ -1298,6 +1298,30 @@ mod tests {
         assert!(hellotrade.trades_lead_the_book());
     }
 
+    /// Phoenix sends a whole, deep book image (limit orders and splines)
+    /// as every `l2Book` message, and its trades lead the image that
+    /// shows them.
+    #[test]
+    fn phoenix_sends_deep_whole_images_and_its_trades_lead() {
+        for instrument in [
+            "PHOENIX.SOLUSDCP",
+            "PHOENIX.KBONKUSDCP",
+            "PHOENIX.EURUSDUSDCP",
+        ] {
+            let phoenix = exchange(instrument);
+            assert_eq!(phoenix, SourceExchange::Phoenix);
+            assert!(!phoenix.is_onchain());
+            assert!(!phoenix.is_order_by_order());
+            assert!(!SourceExchange::instrument_is_order_by_order(
+                &InstrumentId::from(instrument)
+            ));
+            assert!(phoenix.caps_book_depth());
+            assert!(phoenix.feed_waits_for_a_snapshot());
+            assert!(phoenix.trades_lead_the_book());
+            assert!(!phoenix.trades_lead_the_book_by_sequence());
+        }
+    }
+
     #[test]
     fn an_onchain_venue_is_order_by_order() {
         for instrument in ["KURU1.MONUSDC", "KURU2.WETHUSDC", "CRYSTAL.MONUSDC"] {

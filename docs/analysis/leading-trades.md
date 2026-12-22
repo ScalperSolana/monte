@@ -26,9 +26,14 @@ refresh immediately from the cleaned `Feed`.
   reduction, and for `HELLOTRADE`, measured separately on BTC (see
   [HelloTrade](#hellotrade)), `KRAKEN`, measured on each of USDC/USD,
   BTC/USD and ETH/USD (see [Kraken](#kraken)), `CDC`, measured on BTC spot
-  and perpetual (see [CDC](#cdc)), and `QFEX`, where real-time `trade` prints
+  and perpetual (see [CDC](#cdc)), `QFEX`, where real-time `trade` prints
   arrive 167–497 ms before the next 500 ms pulsed `level2` snapshot (see
-  [QFEX](../venues/market-data/qfex.md#trades-and-book-alignment)).
+  [QFEX](../venues/market-data/qfex.md#trades-and-book-alignment)), and
+  `PHOENIX`, where every `trades` print of a 30-minute capture arrived before
+  the first whole-book `l2Book` image at or past its `(slot, slotIndex)`, by
+  324–455 ms at the median, and replay of a 90-minute recording never put a
+  trade after an image that already showed it (see
+  [Phoenix Perpetuals](../venues/market-data/phoenix.md#trades-and-book-alignment)).
 - **Sequence-gated** for `ATLAS` (`trades_lead_the_book: false`,
   `trades_lead_the_book_by_sequence: true`; see [ATLAS](#atlas)), where
   `tradeId` (`core:<seq>:<idx>`) shares `order_book`'s `updateId` sequence

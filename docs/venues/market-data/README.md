@@ -35,6 +35,7 @@ recorder.
 | [OKX](okx.md) | CEX | Tokyo (AWS `ap-northeast-1`) | Levels (diffs) | Trades lead | Yes ([Tardis](tardis.md)) | Yes (Levels) | [Yes](../order-entry/okx.md) |
 | [Pendle V2 AMM (PENDLE)](pendle.md) | Monad | N/A | Levels (AMM curve) | Atomic | Yes (RPC) | Yes (PendleAmm, IOC only) | No |
 | [Pendle LOB](pendle-lob.md) | Off-chain (Ethereum, Monad, HyperEVM, Base, Arbitrum One) | N/A | Levels (images) | No local cleaning | Live-only | Yes (PendleLob) | No |
+| [Phoenix Perpetuals](phoenix.md) | Solana | N/A | Levels (images) | Trades lead | Live-only | Signals only | No |
 | [Polymarket](polymarket.md) | Polygon | London (AWS `eu-west-2`) | Levels (diffs) | Book leads | Yes ([Tardis](tardis.md)) | Yes (Levels) | [Yes](../order-entry/polymarket.md) |
 | [Ondo Perps](ondo.md) | Off-chain | Unknown | Levels (100 per side) | Trades lead | Live-only | Yes (Levels) | [Yes](../order-entry/ondo.md) |
 | [QFEX](qfex.md) | Off-chain | Tokyo (AWS `ap-northeast-1`) | Levels (500 ms snapshots) | Trades lead | Live-only | Yes (Levels) | [Yes](../order-entry/qfex.md) |

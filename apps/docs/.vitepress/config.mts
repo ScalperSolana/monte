@@ -444,6 +444,8 @@ const config = withMermaid({
               { text: "OKX", link: "/venues/market-data/okx" },
               { text: "Pendle V2 AMM (PENDLE)", link: "/venues/market-data/pendle" },
               { text: "Pendle LOB", link: "/venues/market-data/pendle-lob" },
+              { text: "Phoenix Perpetuals (PHOENIX)", link: "/venues/market-data/phoenix" },
+              { text: "Phoenix Verification", link: "/venues/market-data/phoenix-verification" },
               { text: "Polymarket", link: "/venues/market-data/polymarket" },
               { text: "Ondo Perps", link: "/venues/market-data/ondo" },
               { text: "QFEX", link: "/venues/market-data/qfex" },

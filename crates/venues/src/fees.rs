@@ -11,8 +11,8 @@
 
 use crate::{
     atlas, based, binance, bitget, bybit, cdc, coinbase, crystal, extended, gate, hellotrade,
-    hyperliquid, kraken, kucoin, kuru, kuru2, lighter, okx, polymarket, qfex, travix, univ3,
-    univ4,
+    hyperliquid, kraken, kucoin, kuru, kuru2, lighter, okx, phoenix, polymarket, qfex, travix,
+    univ3, univ4,
 };
 use monte_execution::FeeBps;
 
@@ -102,6 +102,14 @@ pub fn default_fee_bps(instrument: &str) -> Option<FeeBps> {
         // `ClearingHouse.market_params.fees_params` on Sui mainnet, 2026-12-10.
         // Priority taker fee (10 bps) applies only when `gas_price > epoch_RGP`.
         crate::aftermath_perps::definition::VENUE => bps(-0.5, 4.5),
+        // Phoenix Perpetuals: 0.5 bps maker / 3.5 bps taker, from the fees page
+        // (docs.phoenix.trade, `phoenix/matching-engine/fees.md`) and each
+        // market's `makerFee`/`takerFee` in `GET /v1/view/exchange/markets`,
+        // both read 2026-12-18. That is the common case: Phoenix's FX perps
+        // (`EURUSD`, `USDJPY`, ...) pay a tenth of it, which the symbol cannot
+        // tell, so give theirs in the simulation spec. Fills against spline
+        // liquidity pay no exchange fee.
+        phoenix::VENUE => bps(0.5, 3.5),
         // Tier 0, charged on every fill at execution; higher tiers are
         // rebated the next day.
         hellotrade::market::VENUE => bps(0.0, 2.0),
@@ -224,6 +232,8 @@ mod tests {
             ("AFPERPS.BTCUSDCP", (-0.5, 4.5)),
             ("HELLOTRADE.BTCUSDCP", (0.0, 2.0)),
             ("QFEX.AAPLUSDP", (5.0, 10.0)),
+            ("PHOENIX.SOLUSDCP", (0.5, 3.5)),
+            ("PHOENIX.KBONKUSDCP", (0.5, 3.5)),
             ("UNIV3.143.MONUSDC_3000", (-30.0, 30.0)),
             ("UNIV4.143.MONUSDC_500", (-5.0, 5.0)),
             ("PENDLE.143.PT_SUSDE_28JAN2027_9BF15C", (0.0, 0.0)),

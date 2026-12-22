@@ -47,7 +47,7 @@ and OKX, and one per Databento `(dataset, schema)` subscription).
 
 | Kind | Venues | Writer | Can re-fetch the past |
 | --- | --- | --- | --- |
-| Websocket, level-based | Binance, Bitget, Bybit, CDC, Coinbase, Gate, Hyperliquid, Kraken, KuCoin, Lighter, OKX, PENDLELOB, Polymarket, QFEX, Travix, Upbit | `RotatingAvroWriter` | No: a stopped recorder leaves a gap |
+| Websocket, level-based | Binance, Bitget, Bybit, CDC, Coinbase, Gate, Hyperliquid, Kraken, KuCoin, Lighter, OKX, PENDLELOB, Phoenix, Polymarket, QFEX, Travix, Upbit | `RotatingAvroWriter` | No: a stopped recorder leaves a gap |
 | Websocket, level-based | HelloTrade | Its own archive writer | No |
 | Market-data API | Databento | `RotatingAvroWriter`; `databento_backfill` for history | Yes, through the historical API |
 | Market-data API, quotes only | [Pyth Pro](../venues/market-data/pyth.md) | `RotatingAvroWriter`; `pyth_backfill` for history | Yes, through the REST history API |
@@ -150,8 +150,8 @@ book.
   Polymarket** recorders keep the book and write an image of it every minute
   into the event stream.
 - **Hyperliquid, non-MBO Databento (`MBP-1`, `CMBP-1`, `MBP-10`), HelloTrade,
-  PENDLELOB, QFEX, and Upbit** receive a full book snapshot on every book
-  message, so every message is an image.
+  PENDLELOB, Phoenix, QFEX, and Upbit** receive a full book snapshot on every
+  book message, so every message is an image.
 - **Pyth Pro** sends one quote (best bid and ask) per feed per channel tick;
   every fresh quote is a top-of-book image, and a carried-forward tick changes
   nothing.
@@ -198,6 +198,8 @@ Choose the process boundary based on which markets can restart together.
   independently. Binance, Bitget, Bybit, Gate, KuCoin and OKX run one unit per
   category (`<VENUE>_CATEGORY`). Earlier shared recorders could keep recording
   one category after another stopped, leaving the service manager unaware.
+- **One socket.** Phoenix subscribes every market on one socket in one
+  process, so any failure restarts all its markets together.
 
 On-chain recorders follow finalized blocks over a websocket and reconnect
 with backoff when it drops, then catch up the finalized head over RPC. Chain

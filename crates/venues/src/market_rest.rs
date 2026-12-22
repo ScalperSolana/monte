@@ -10,21 +10,69 @@ pub(crate) async fn get_json<T: serde::de::DeserializeOwned>(
     venue: &str,
     url: &str,
 ) -> Result<T, String> {
+    let body = get_text(http, venue, url).await?;
+    serde_json::from_str(&body).map_err(|error| format!("bad {venue} response from {url}: {error}"))
+}
+
+/// GET `url` and return its body, as [`get_json`] does, for a caller that
+/// parses into types borrowing from the body.
+pub(crate) async fn get_text(
+    http: &reqwest::Client,
+    venue: &str,
+    url: &str,
+) -> Result<String, String> {
+    get_text_or_status(http, venue, url)
+        .await
+        .map_err(|failure| failure.message)
+}
+
+/// A GET that failed, as [`get_text_or_status`] reports it.
+#[derive(Debug)]
+pub(crate) struct RestFailure {
+    /// The text [`get_text`] reports for the same failure.
+    pub(crate) message: String,
+    /// The status, when the venue answered with one that is not a success.
+    pub(crate) status: Option<reqwest::StatusCode>,
+    /// The `Retry-After` header as the venue sent it, unparsed, when it
+    /// answered with one.
+    pub(crate) retry_after: Option<String>,
+}
+
+/// [`get_text`], keeping the status and the `Retry-After` header of a
+/// failed answer, for a caller that honours a rate limit.
+pub(crate) async fn get_text_or_status(
+    http: &reqwest::Client,
+    venue: &str,
+    url: &str,
+) -> Result<String, RestFailure> {
+    let failed = |message: String| RestFailure {
+        message,
+        status: None,
+        retry_after: None,
+    };
     let response = http
         .get(url)
         .header(reqwest::header::USER_AGENT, "monte-market-data")
         .send()
         .await
-        .map_err(|error| format!("{venue} request {url} failed: {error}"))?;
+        .map_err(|error| failed(format!("{venue} request {url} failed: {error}")))?;
     let status = response.status();
+    let retry_after = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
     let body = response
         .text()
         .await
-        .map_err(|error| format!("{venue} request {url} failed: {error}"))?;
+        .map_err(|error| failed(format!("{venue} request {url} failed: {error}")))?;
     if !status.is_success() {
-        return Err(format!("{venue} request {url} failed: {status}: {body}"));
+        return Err(RestFailure {
+            message: format!("{venue} request {url} failed: {status}: {body}"),
+            status: Some(status),
+            retry_after,
+        });
     }
-    serde_json::from_str(&body).map_err(|error| format!("bad {venue} response from {url}: {error}"))
+    Ok(body)
 }
 
 /// Strict spelling for venues that use uppercase alphanumeric symbols.
@@ -92,6 +140,58 @@ pub(crate) use crate::evm::market_definition::DistinctNames;
 mod tests {
     use super::*;
 
+    /// A local server answering every request with `response`, a whole
+    /// HTTP/1.1 response; returns its URL.
+    async fn answer_with(response: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/markets", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request).await;
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        url
+    }
+
+    /// A refused GET keeps its status and `Retry-After` for the caller that
+    /// asks, and [`get_text`] still reports the same text, so the venues
+    /// that use it see no change.
+    #[tokio::test]
+    async fn a_refused_get_keeps_its_status_and_retry_after() {
+        let url = answer_with(
+            "HTTP/1.1 429 Too Many Requests\r\nretry-after: 90\r\ncontent-length: 4\r\nconnection: close\r\n\r\nslow",
+        )
+        .await;
+        let http = reqwest::Client::new();
+        let failure = get_text_or_status(&http, "TEST", &url).await.unwrap_err();
+        assert_eq!(failure.status, Some(reqwest::StatusCode::TOO_MANY_REQUESTS));
+        assert_eq!(failure.retry_after.as_deref(), Some("90"));
+        let expected = format!("TEST request {url} failed: 429 Too Many Requests: slow");
+        assert_eq!(failure.message, expected);
+        assert_eq!(get_text(&http, "TEST", &url).await.unwrap_err(), expected);
+
+        let url = answer_with(
+            "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        )
+        .await;
+        let failure = get_text_or_status(&http, "TEST", &url).await.unwrap_err();
+        assert_eq!(
+            (
+                failure.status.map(|status| status.as_u16()),
+                failure.retry_after
+            ),
+            (Some(503), None)
+        );
+
+        let url =
+            answer_with("HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n[]")
+                .await;
+        assert_eq!(get_text_or_status(&http, "TEST", &url).await.unwrap(), "[]");
+    }
+
     #[test]
     fn strict_symbol_errors_identify_the_field_without_echoing_input() {
         let symbol = "A".repeat(64);
@@ -119,7 +219,10 @@ mod tests {
         assert_eq!(parse_positive_decimal("-1"), None);
         assert_eq!(parse_positive_decimal("NaN"), None);
         assert_eq!(parse_positive_decimal("inf"), None);
-        assert_eq!(normalize_optional_positive(Some(" 0.5 ")).as_deref(), Some("0.5"));
+        assert_eq!(
+            normalize_optional_positive(Some(" 0.5 ")).as_deref(),
+            Some("0.5")
+        );
         assert_eq!(normalize_optional_positive(Some("0")), None);
         assert_eq!(normalize_optional_positive(None), None);
     }

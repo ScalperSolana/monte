@@ -1240,6 +1240,24 @@ mod tests {
                 )),
             ),
             (
+                "PHOENIX",
+                "SOLUSDCP",
+                MarketDataUpdate::book_snapshot(BookSnapshot::new(
+                    T,
+                    InstrumentId::from("PHOENIX.SOLUSDCP"),
+                    vec![FeedBookLevel::aggregate(55.71, 19.0)],
+                    vec![FeedBookLevel::aggregate(55.73, 1.5)],
+                )),
+            ),
+            (
+                "PHOENIX",
+                "SOLUSDCP",
+                MarketDataUpdate::trade_update(
+                    "PHOENIX.SOLUSDCP",
+                    TradeUpdate::new(T, Side::Buy, 55.72, 0.07),
+                ),
+            ),
+            (
                 "pendle",
                 "143.YT_SUSDE_28JAN2027_9BF15C",
                 MarketDataUpdate::trade_update(

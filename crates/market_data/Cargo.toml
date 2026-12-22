@@ -45,6 +45,7 @@ monte-execution.workspace = true
 monte-post-trade.workspace = true
 monte-simulator.workspace = true
 monte-strategy.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

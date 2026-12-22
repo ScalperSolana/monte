@@ -1,6 +1,7 @@
-//! Replay for venues that archive absolute level changes: Binance, Bitget,
-//! Bybit, CDC, Coinbase, Extended, Gate, Kraken, KuCoin, Lighter, OKX,
-//! Polymarket, QFEX, and Upbit.
+//! Replay for venues that archive absolute level changes: Atlas, Based,
+//! Binance, Bitget, Bybit, CDC, Coinbase, Extended, Gate, Kalshi, Kraken,
+//! KuCoin, Lighter, OKX, PENDLELOB, Phoenix, Polymarket, QFEX, Travix, and
+//! Upbit.
 //!
 //! Their event streams share one payload union (snapshot, level changes,
 //! trade), so one reader serves them all. Each event replays as the live
@@ -17,16 +18,17 @@
 
 use super::continuation::ReplayContinuation;
 use super::recorded_markets::market_dir_name;
+use super::recording_gaps::{RecordingGaps, reaching_start, unseed_after};
 use super::segments::Segments;
 use crate::avro_files::{discover_avro_files, ensure_partition_covers_end};
 use crate::level_events::{ArchivedTradeSide, Level, LevelChange, is_print};
+use anyhow::{Context, Result, anyhow};
 use monte_core::{InstrumentId, Side, Timestamp};
 use monte_engine::{BookSnapshot, MarketDataPacket, MarketDataUpdate, SourceExchange};
 use monte_feed::{
     BookUpdate, BybitTradeUpdate, CoinbaseTradeUpdate, FeedBookLevel, LighterTradeUpdate,
     MultiLevelBookUpdate, OkxTradeUpdate, PublicTradeUpdate, TradeUpdate,
 };
-use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
 use std::path::Path;
 
@@ -70,6 +72,67 @@ pub(super) fn load_venue_events_packets(
     continuation: Option<&mut ReplayContinuation>,
     #[cfg(feature = "profiling")] profile: Option<&mut HistoricalReplayProfile>,
 ) -> Result<Vec<MarketDataPacket>> {
+    venue_events_packets(
+        archive,
+        RecordingGaps::Ignored,
+        market_data_root,
+        venue_dir,
+        venue_label,
+        instrument,
+        start_ns,
+        end_ns,
+        require_end_coverage,
+        continuation,
+        #[cfg(feature = "profiling")]
+        profile,
+    )
+}
+
+/// [`load_venue_events_packets`] for a venue whose book must not be carried
+/// across a hole between segments (see [`super::recording_gaps`]).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn load_venue_events_packets_unseeding_gaps(
+    archive: &LevelArchive,
+    market_data_root: &Path,
+    venue_dir: &str,
+    venue_label: &str,
+    instrument: &InstrumentId,
+    start_ns: Timestamp,
+    end_ns: Timestamp,
+    require_end_coverage: bool,
+    continuation: Option<&mut ReplayContinuation>,
+    #[cfg(feature = "profiling")] profile: Option<&mut HistoricalReplayProfile>,
+) -> Result<Vec<MarketDataPacket>> {
+    venue_events_packets(
+        archive,
+        RecordingGaps::Unseeded,
+        market_data_root,
+        venue_dir,
+        venue_label,
+        instrument,
+        start_ns,
+        end_ns,
+        require_end_coverage,
+        continuation,
+        #[cfg(feature = "profiling")]
+        profile,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn venue_events_packets(
+    archive: &LevelArchive,
+    gaps: RecordingGaps,
+    market_data_root: &Path,
+    venue_dir: &str,
+    venue_label: &str,
+    instrument: &InstrumentId,
+    start_ns: Timestamp,
+    end_ns: Timestamp,
+    require_end_coverage: bool,
+    continuation: Option<&mut ReplayContinuation>,
+    #[cfg(feature = "profiling")] profile: Option<&mut HistoricalReplayProfile>,
+) -> Result<Vec<MarketDataPacket>> {
     let events = market_data_root.join(venue_dir).join("events");
     let dir = market_dir_name(&events, instrument.as_str())?.ok_or_else(|| {
         anyhow!(
@@ -77,14 +140,16 @@ pub(super) fn load_venue_events_packets(
             events.display()
         )
     })?;
-    load_level_packets(
+    level_packets(
         archive,
+        gaps,
         &events.join(dir),
         instrument,
         start_ns,
         end_ns,
         require_end_coverage,
         continuation,
+        |_, _| Ok(()),
         #[cfg(feature = "profiling")]
         profile,
     )
@@ -129,6 +194,37 @@ pub(super) fn load_level_packets_with_segment_transform<F>(
     end_ns: Timestamp,
     require_end_coverage: bool,
     continuation: Option<&mut ReplayContinuation>,
+    transform_segment: F,
+    #[cfg(feature = "profiling")] profile: Option<&mut HistoricalReplayProfile>,
+) -> Result<Vec<MarketDataPacket>>
+where
+    F: FnMut(&Path, &mut [LevelEvent]) -> Result<()>,
+{
+    level_packets(
+        archive,
+        RecordingGaps::Ignored,
+        partition_root,
+        instrument,
+        start_ns,
+        end_ns,
+        require_end_coverage,
+        continuation,
+        transform_segment,
+        #[cfg(feature = "profiling")]
+        profile,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn level_packets<F>(
+    archive: &LevelArchive,
+    gaps: RecordingGaps,
+    partition_root: &Path,
+    instrument: &InstrumentId,
+    start_ns: Timestamp,
+    end_ns: Timestamp,
+    require_end_coverage: bool,
+    continuation: Option<&mut ReplayContinuation>,
     mut transform_segment: F,
     #[cfg(feature = "profiling")] mut profile: Option<&mut HistoricalReplayProfile>,
 ) -> Result<Vec<MarketDataPacket>>
@@ -147,7 +243,7 @@ where
         None => &mut transient,
     };
     let start_ns = if archive.seeds_from_snapshot && !continuing {
-        newest_snapshot_ns(partition_root, segments, start_ns)?.unwrap_or(start_ns)
+        newest_snapshot_ns(partition_root, segments, start_ns, gaps)?.unwrap_or(start_ns)
     } else {
         start_ns
     };
@@ -167,6 +263,21 @@ where
         read_events(archive, rows, start_ns, end_ns, &mut events);
         if events.len() > before {
             transform_segment(path, &mut events[before..])?;
+        }
+        if gaps == RecordingGaps::Unseeded
+            && let Some(unseed_ns) = unseed_after(partition_root, path)?
+            && (start_ns..end_ns).contains(&unseed_ns)
+        {
+            events.push(LevelEvent {
+                timestamp_ns: unseed_ns,
+                venue_timestamp_ns: None,
+                source_sequence: None,
+                kind: LevelEventKind::Snapshot {
+                    snapshot_kind: 0,
+                    bids: Vec::new(),
+                    asks: Vec::new(),
+                },
+            });
         }
     }
     #[cfg(feature = "profiling")]
@@ -199,13 +310,19 @@ pub(super) fn replay_archive_file(
 }
 
 /// The receive time of the newest archived snapshot at or before `start_ns`,
-/// within [`SEED_LOOKBACK_NS`] of it.
+/// within [`SEED_LOOKBACK_NS`] of it, and with [`RecordingGaps::Unseeded`]
+/// in segments no hole separates from the start.
 fn newest_snapshot_ns(
     partition_root: &Path,
     segments: &mut Segments,
     start_ns: i64,
+    gaps: RecordingGaps,
 ) -> Result<Option<i64>> {
     let earliest_ns = start_ns.saturating_sub(SEED_LOOKBACK_NS);
+    let mut paths = discover_avro_files(partition_root, earliest_ns, start_ns.saturating_add(1))?;
+    if gaps == RecordingGaps::Unseeded {
+        paths = reaching_start(&paths, start_ns);
+    }
     // Read back from the newest segment and stop at the first that holds a
     // snapshot. Segments of one partition do not overlap in time and come
     // sorted, so no earlier one can hold a newer snapshot. The lookback spans
@@ -214,10 +331,7 @@ fn newest_snapshot_ns(
     // only when the start lands in the moment before that image or the
     // recorder was out of sync across the boundary. Reading it regardless
     // decoded a whole segment that `Segments::retain` then dropped.
-    for path in discover_avro_files(partition_root, earliest_ns, start_ns.saturating_add(1))?
-        .iter()
-        .rev()
-    {
+    for path in paths.iter().rev() {
         let newest = segments
             .rows_with::<ArchivedRecord, _>(
                 path,

@@ -346,6 +346,34 @@ class MarketDataCatalogTests(unittest.TestCase):
             # Without the header, it is unresolved.
             with self.assertRaises(UnresolvedMarketError):
                 classify_partition(prefix)
+    def test_phoenix_markets_resolve_from_the_recorders_header(self) -> None:
+        # The definition the Phoenix recorder wrote into an ORCA segment's
+        # header on 2026-12-18, verbatim.
+        definition = (
+            b'{"schema_version":1,"instrument":"PHOENIX.ORCAUSDCP","venue_symbol":"ORCA",'
+            b'"asset_id":96,"market_pubkey":"Cm5wBBtANNaMVjujv7pvzFnKNSDeqeQ5DfnnjnuehX62",'
+            b'"base":"ORCA","quote":"USDC","tick_size_quote_lots":10,"base_lots_decimals":1,'
+            b'"price_tick":"0.0001","quantity_step":"0.1","asset_class":"crypto"}'
+        )
+        with TemporaryDirectory() as tmp:
+            prefix = ("phoenix", "events", "ORCAUSDCP")
+            segment = self._write_avro(
+                Path(tmp).joinpath(*prefix, "2026", "12", "18", "100_200.avro"),
+                _avro_header(
+                    {
+                        "exchange": b"PHOENIX",
+                        "stream": b"events",
+                        "symbol": b"ORCAUSDCP",
+                        "venue_symbol": b"ORCA",
+                        "market_definition": definition,
+                    }
+                ),
+            )
+            key, stream = classify_partition(prefix, segment_path=segment)
+            self.assertEqual((key.exchange, key.instrument, stream), ("PHOENIX", "ORCAUSDCP", "events"))
+            with self.assertRaises(UnresolvedMarketError):
+                classify_partition(prefix)
+
     def test_resolving_venues_name_unlisted_markets_from_the_segment_header(self) -> None:
         # Coinbase, Kraken, Lighter, Databento, and HelloTrade recorders name
         # each market themselves and write its definition into every segment.
@@ -380,6 +408,10 @@ class MarketDataCatalogTests(unittest.TestCase):
             (("extended", "perp", "events", "BTCUSDCP"), "EXTENDED.BTCUSDCP", "events"),
             (("extended", "spot", "events", "BTCUSDC"), "EXTENDED.BTCUSDC", "events"),
             (("qfex", "events", "AAPLUSDP"), "QFEX.AAPLUSDP", "events"),
+            (("phoenix", "events", "SOLUSDCP"), "PHOENIX.SOLUSDCP", "events"),
+            (("phoenix", "events", "KBONKUSDCP"), "PHOENIX.KBONKUSDCP", "events"),
+            (("phoenix", "funding", "SOLUSDCP"), "PHOENIX.SOLUSDCP", "funding"),
+            (("phoenix", "mark", "SOLUSDCP"), "PHOENIX.SOLUSDCP", "mark"),
             (("kalshi", "event", "events", "KXBTC-26DEC31-T100000"), "KALSHI.KXBTC-26DEC31-T100000", "events"),
             (("kalshi", "perp", "events", "BTCUSDP"), "KALSHI.PERP.BTCUSDP", "events"),
             (("db", "equsm", "events", "AAPL"), "DB.EQUSM.AAPL", "events"),

@@ -1,0 +1,16 @@
+{
+ "overview": {
+  "ETH": {
+   "timestamp": 1797656400,
+   "fundingAmountPerUnit": "0.019000000000",
+   "markPrice": "1556.100000000000",
+   "fundingRate": "0.122100122100"
+  }
+ },
+ "rates": {
+  "ETH": {
+   "timestamp": 1797656400,
+   "fundingRatePercentage": "0.001221"
+  }
+ }
+}

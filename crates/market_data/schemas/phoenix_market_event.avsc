@@ -1,0 +1,198 @@
+{
+  "type": "record",
+  "name": "MarketEvent",
+  "namespace": "trade.phoenix.marketdata.v1",
+  "doc": "Phoenix Perpetuals public websocket market data event row stored in an Avro Object Container File. Books are whole l2Book images (bypassExecutionBand unset) and trades are taker trades from the trades channel.",
+  "fields": [
+    {
+      "name": "eventType",
+      "type": {
+        "type": "enum",
+        "name": "EventType",
+        "symbols": ["Reserved0", "Snapshot", "L2Update", "Trade"]
+      },
+      "doc": "Valid binary enum codes are Snapshot=1, L2Update=2, Trade=3. Reserved0 is invalid. Phoenix writes no L2Update: every l2Book message is a whole book."
+    },
+    {
+      "name": "sequenceNumber",
+      "type": "long",
+      "doc": "Writer-local monotonic publisher sequence number per instrument: the live envelope that carried the row."
+    },
+    {
+      "name": "timestampNs",
+      "type": "long",
+      "doc": "Phoenix's own timestamp (whole Unix seconds on both channels) in Unix epoch nanoseconds. An empty unseed snapshot carries the venue time of the crossed image it replaces."
+    },
+    {
+      "name": "receivedTimestampNs",
+      "type": "long",
+      "doc": "Local socket-read receive time in Unix epoch nanoseconds: the replay clock."
+    },
+    {
+      "name": "symbol",
+      "type": "string",
+      "doc": "Instrument symbol after the PHOENIX. prefix, for example SOLUSDCP."
+    },
+    {
+      "name": "slot",
+      "type": "long",
+      "doc": "Solana slot of the book image or trade. 0 on an empty book the recorder made itself, with no venue image behind it: a book gone stale, or the empty book before a run's first trade of the market."
+    },
+    {
+      "name": "slotIndex",
+      "type": ["null", "int"],
+      "default": null,
+      "doc": "Phoenix's index within the slot. (slot, slotIndex) orders a market's events; book images that step back are dropped. Null on a book image Phoenix sent without one (its SDK marks the index optional; never seen live): within its slot such an image is kept in the order it came. Null also on an empty book the recorder made itself (slot 0). Trades always carry one. Files written before this field was nullable hold a plain int, which a reader with this schema reads as the int branch."
+    },
+    {
+      "name": "payload",
+      "type": [
+        {
+          "type": "record",
+          "name": "SnapshotPayload",
+          "fields": [
+            {
+              "name": "bids",
+              "type": {
+                "type": "array",
+                "items": {
+                  "type": "record",
+                  "name": "SnapshotBidLevel",
+                  "fields": [
+                    { "name": "price", "type": "double" },
+                    { "name": "size", "type": "double" }
+                  ]
+                }
+              }
+            },
+            {
+              "name": "asks",
+              "type": {
+                "type": "array",
+                "items": {
+                  "type": "record",
+                  "name": "SnapshotAskLevel",
+                  "fields": [
+                    { "name": "price", "type": "double" },
+                    { "name": "size", "type": "double" }
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        {
+          "type": "record",
+          "name": "L2UpdatePayload",
+          "fields": [
+            {
+              "name": "changes",
+              "type": {
+                "type": "array",
+                "items": {
+                  "type": "record",
+                  "name": "LevelChange",
+                  "fields": [
+                    {
+                      "name": "side",
+                      "type": {
+                        "type": "enum",
+                        "name": "BookSide",
+                        "symbols": ["Reserved0", "Buy", "Sell"]
+                      }
+                    },
+                    { "name": "price", "type": "double" },
+                    {
+                      "name": "size",
+                      "type": "double",
+                      "doc": "Updated aggregate quantity at the price level. Zero removes the level."
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        {
+          "type": "record",
+          "name": "TradePayload",
+          "fields": [
+            {
+              "name": "side",
+              "type": {
+                "type": "enum",
+                "name": "TradeSide",
+                "symbols": ["Reserved0", "Buy", "Sell"]
+              },
+              "doc": "Aggressor (taker) side: Phoenix side bid is Buy, ask is Sell."
+            },
+            {
+              "name": "price",
+              "type": "double",
+              "doc": "quoteLots / baseLots in USDC per base unit: a VWAP over numFills, which can fall between ticks."
+            },
+            {
+              "name": "size",
+              "type": "double",
+              "doc": "baseLots in base units."
+            },
+            {
+              "name": "tradeId",
+              "type": "string",
+              "doc": "tradeSequenceNumber as decimal text."
+            },
+            {
+              "name": "tradeSequenceNumber",
+              "type": "long",
+              "doc": "Phoenix's per-market trade counter: +1 per trade, across connections."
+            },
+            {
+              "name": "numFills",
+              "type": "int",
+              "doc": "Maker fills the taker order made."
+            },
+            {
+              "name": "taker",
+              "type": "string",
+              "doc": "Taker authority, base58."
+            },
+            {
+              "name": "baseLots",
+              "type": "long",
+              "doc": "Exact base lots filled (baseLotsFilled)."
+            },
+            {
+              "name": "quoteLots",
+              "type": "long",
+              "doc": "Exact quote lots filled (quoteLotsFilled; one quote lot is 10^-6 USDC)."
+            },
+            {
+              "name": "feeInQuoteLots",
+              "type": "long",
+              "doc": "Exchange fee the taker paid, in quote lots."
+            },
+            {
+              "name": "builderAuthority",
+              "type": ["null", "string"],
+              "default": null,
+              "doc": "flightMarketFee.builderAuthority, when the trade paid a builder fee."
+            },
+            {
+              "name": "builderFeeInQuoteLots",
+              "type": ["null", "long"],
+              "default": null,
+              "doc": "flightMarketFee.feeInQuoteLots, when the trade paid a builder fee."
+            },
+            {
+              "name": "builderTradeEventIndex",
+              "type": ["null", "int"],
+              "default": null,
+              "doc": "flightMarketFee.tradeEventIndex, when the trade paid a builder fee."
+            }
+          ]
+        }
+      ],
+      "doc": "Event-specific payload. The branch must agree with eventType."
+    }
+  ]
+}

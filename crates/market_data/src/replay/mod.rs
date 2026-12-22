@@ -30,6 +30,7 @@ mod lighter;
 mod okx;
 pub(crate) mod onchain;
 mod pendle_lob;
+mod phoenix;
 mod polymarket;
 #[cfg(feature = "profiling")]
 mod profile;
@@ -38,6 +39,7 @@ mod qfex;
 mod sequenced;
 mod receive_time;
 pub(crate) mod recorded_markets;
+mod recording_gaps;
 pub(crate) mod segments;
 mod size_rules;
 mod tardis;
@@ -101,6 +103,7 @@ use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 use okx::OkxHistoricalSource;
 use pendle_lob::PendleLobHistoricalSource;
+use phoenix::PhoenixHistoricalSource;
 use polymarket::PolymarketHistoricalSource;
 use pyth::PythHistoricalSource;
 use qfex::QfexHistoricalSource;
@@ -848,6 +851,7 @@ impl HistoricalMarketDataReader {
             "LIGHTER" => load!(LighterHistoricalSource),
             "HELLOTRADE" => load!(HelloTradeHistoricalSource),
             "PENDLELOB" => load!(PendleLobHistoricalSource),
+            "PHOENIX" => load!(PhoenixHistoricalSource),
             "QFEX" => load!(QfexHistoricalSource),
             "KALSHI" => load!(KalshiHistoricalSource),
             "TRAVIX" => TravixHistoricalSource.load_packets(

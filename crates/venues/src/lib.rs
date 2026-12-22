@@ -31,6 +31,7 @@ pub mod okx;
 pub mod ondo;
 pub mod pendle;
 pub mod pendle_lob;
+pub mod phoenix;
 pub mod polymarket;
 pub mod pyth;
 pub mod qfex;

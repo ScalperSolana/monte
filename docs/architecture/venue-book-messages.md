@@ -63,13 +63,15 @@ message" does not mean "whole book"; see
 | Lighter | `order_book/{market_index}` and `trade/{market_index}` | One venue snapshot of the book, not capped by the subscription, then level deltas | On subscribe only | About 15 on ETH, 1 on MON | Several, with liquidations in the same message |
 | OKX | `books`, `bbo-tbt`, and `trades` (or VIP `books50-l2-tbt` / `books-l2-tbt` + `trades`) | One venue snapshot of 400 levels a side, then 100 ms level deltas with 10 ms `bbo-tbt` arbitrated over the touch (or 10 ms incremental depth on VIP channels), verified by `prevSeqId`. Before 2026-07-04 the recorder used `books5`: a venue snapshot of 5 levels a side every time | On subscribe and after a `prevSeqId` gap resubscribe | About 10 on ETH swap, 3 on MON swap (pre-`bbo-tbt`) | Several |
 | PENDLELOB | Socket.IO `/pendle-v2` room `market:<chain>-<addr>:order-book:precision-<p>`, plus optional on-chain `PendleLimitRouter` `OrderFilledV2` logs | Full pure limit-order (`includeAmm = false`) snapshot normalized into paired `PT` and `YT` books in `accountingAsset` | Every book message | About 0.2 per market (~5 s snapshot cadence) | One per on-chain `OrderFilledV2` log when fills are enabled (Socket.IO sends book snapshots only) |
+| Phoenix | `l2Book` and `trades`, one socket for every market | A whole-book image (limit orders and spline liquidity) every time, sent only when the book changes; no deltas | Every book message | About 1.7 on BTC, 1.2 on SOL, 0.14 on ORCA | One in the captured messages; each print is a whole taker order |
 | Polymarket | CLOB `market` channel (`book`, `price_change`, `last_trade_price`) | Full venue `book` snapshot on subscribe and after trade matches, plus absolute level changes (`price_change`) verified against reported `best_bid`/`best_ask` (coalescing same-timestamp multi-frame sweeps); the recorder adds an image of its book every minute | On subscribe, after matches, and every minute | About 400–660 on active 5m crypto markets | One |
 | Upbit | `orderbook` and `trade` | A venue snapshot of the top 30 levels a side, every time | Every book message | About 10 | One |
 | Databento | `MBP-1` (EQUS.MINI, IEXG.TOPS), `CMBP-1` (XNAS.BASIC), `MBP-10` (XNAS.ITCH, ARCX.PILLAR, BATS.PITCH, XNYS.PILLAR, EDGX.PITCH) + `Trades`; or `MBO` (XNAS.ITCH, ARCX.PILLAR, BATS.PITCH, XNYS.PILLAR, EDGX.PITCH) | A venue snapshot of the top 1 or 10 levels every time (`MBP-1`/`CMBP-1`/`MBP-10`), or order-by-order updates with minute recorder book snapshots (`MBO`) | Every book message (`MBO`: on start and every minute) | Not measured | One |
 | Pyth Pro | `stream`, one channel (`fixed_rate@200ms` by default) | One aggregate quote per feed per tick: best bid, best ask and price, with no sizes; a tick whose price was not regenerated carries the last one forward | Every fresh quote (top of book only, at a nominal size) | 5 at `fixed_rate@200ms` | None: Pyth sends no trades |
 
 Rates are from 2026-10-24 recordings, except Bybit's (its merged recorder on
-2026-10-29) and Kraken's (2026-11-11). A recorder restart also
+2026-10-29), Kraken's (2026-11-11), and Phoenix's (a 90-minute recording on
+2026-12-18). A recorder restart also
 resubscribes, which brings a new venue snapshot; see
 [How each venue seeds](market-data-feeds.md#how-each-venue-seeds).
 
@@ -85,6 +87,9 @@ Details the table has no room for:
 - Kraken documents a trade's price as the average price of the trade, and one
   message may batch trades from different taker orders. The recorder archives
   one row per trade, keyed by Kraken's trade id.
+- Phoenix's `trades` channel sends one print per taker order with no price
+  field: price is the order's quote lots over its base lots, the VWAP of its
+  fills, so a multi-fill order can print between ticks.
 - Not every trade a venue sends printed on its order book. Liquidation
   backstops (`INSURANCE_FUND`) and auto-deleveraging (`ADL` / deleveraging)
   are venue-forced position closures matched off-book rather than market-taker
@@ -103,9 +108,9 @@ Details the table has no room for:
 
   [Binance Market Data](../venues/market-data/binance.md) lists every Binance field
   and what the recorder does with it.
-- On Binance, Bybit, HelloTrade, Kraken, Lighter, and OKX, a trade often
-  reaches replay in the same packet as, or just before, the book update it
-  causes, so the feed applies the trade to its own book; see
+- On Binance, Bybit, HelloTrade, Kraken, Lighter, OKX, and Phoenix, a trade
+  often reaches replay in the same packet as, or just before, the book update
+  it causes, so the feed applies the trade to its own book; see
   [Adjusting Books for Trades](../concepts/market-data.md#adjusting-books-for-trades).
 
 ### Bybit's merged book
@@ -188,10 +193,13 @@ What the Engine keeps:
 
 - Replay and the strategy keep a deep level venue's book only within
   `max_book_depth_bps` of the midpoint, 200 bps by default (Binance, Bybit,
-  Coinbase, Gate, Kraken, KuCoin, Lighter, OKX, SLIPSTREAM, UNIV3, UNIV4); see
+  Coinbase, Gate, Kraken, KuCoin, Lighter, OKX, Phoenix, SLIPSTREAM, UNIV3,
+  UNIV4); see
   [Feed settings](../concepts/strategies/config.md#feed-settings). Binance and
   Kraken books, and Coinbase, Lighter, and OKX MON books, are therefore much
-  shallower than the venue sends.
+  shallower than the venue sends. Phoenix sends the whole book in every
+  image, up to 204 levels a side on BTC reaching 99.8% below and 1,160% above
+  mid (2026-12-18), so it is capped too.
 - Non-MBO Databento resolves to `SourceExchange::Other`: not capped, does not
   wait for a book image, applies no trade to its book. Databento MBO
   (`XNAS.DBMBO.*`, `ARCX.DBMBO.*`, `BATS.DBMBO.*`, `XNYS.DBMBO.*`, `EDGX.DBMBO.*`) resolves to `SourceExchange::DatabentoMbo`: order-by-order,
