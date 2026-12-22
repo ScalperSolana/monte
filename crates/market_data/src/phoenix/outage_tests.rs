@@ -64,7 +64,12 @@ fn trade(sequence: u64) -> PhoenixPayload {
 
 /// Write SOL's segment `<start>_<stop>.avro` under `root`, as the recorder
 /// does: its header names the market, and each row is `(received, event)`.
-fn segment(root: &Path, start: i64, stop: i64, rows: Vec<(i64, PhoenixPayload)>) -> PathBuf {
+pub(super) fn segment(
+    root: &Path,
+    start: i64,
+    stop: i64,
+    rows: Vec<(i64, PhoenixPayload)>,
+) -> PathBuf {
     let schema = Schema::parse_str(SCHEMA).unwrap();
     let dir =
         dated_partition_dir(&root.join("market_data/phoenix/events/SOLUSDCP"), start).unwrap();

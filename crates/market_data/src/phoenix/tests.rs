@@ -609,6 +609,37 @@ pub(super) enum Step {
     Receive(ClientLog, Duration),
     /// Run this, between two frames.
     Do(Box<dyn FnOnce() + Send>),
+    /// For up to `within`, send `frames(n)` for n = 0, 1, ... every
+    /// `every`, log every text frame the recorder sends, and answer each
+    /// `marketStatsV2` subscribe or unsubscribe as Phoenix does (an ack
+    /// echoing it, `subscribed` or `unsubscribed`); end after the first
+    /// one if `until_asked`.
+    Serve {
+        log: ClientLog,
+        within: Duration,
+        every: Duration,
+        frames: Box<dyn FnMut(u64) -> Vec<String> + Send>,
+        until_asked: bool,
+    },
+}
+
+/// Phoenix's ack of a `marketStatsV2` subscribe or unsubscribe, if
+/// `request` is one.
+fn stats_answer(request: &JsonValue) -> Option<String> {
+    let status = match request["type"].as_str()? {
+        "subscribe" => "subscribed",
+        "unsubscribe" => "unsubscribed",
+        _ => return None,
+    };
+    (request["subscription"]["channel"] == "marketStatsV2").then(|| {
+        json!({
+            "channel": "subscriptionStatus",
+            "status": status,
+            "subscription": request["subscription"],
+            "clientId": "test",
+        })
+        .to_string()
+    })
 }
 
 /// The text frames the recorder sent after its first subscribes.
@@ -674,6 +705,46 @@ pub(super) async fn phoenix_socket(markets: &[&str], steps: Vec<Step>, close: bo
                 }
                 Step::Do(action) => {
                     action();
+                    Ok(())
+                }
+                Step::Serve {
+                    log,
+                    within,
+                    every,
+                    mut frames,
+                    until_asked,
+                } => {
+                    let deadline = tokio::time::Instant::now() + within;
+                    let mut asked = false;
+                    let mut n = 0;
+                    while !asked && tokio::time::Instant::now() < deadline {
+                        for text in frames(n) {
+                            if socket.send(Message::Text(text.into())).await.is_err() {
+                                return;
+                            }
+                        }
+                        n += 1;
+                        let pause = (tokio::time::Instant::now() + every).min(deadline);
+                        while let Ok(Some(Ok(message))) =
+                            tokio::time::timeout_at(pause, socket.next()).await
+                        {
+                            let Message::Text(text) = message else {
+                                continue;
+                            };
+                            let request: JsonValue = serde_json::from_str(text.as_str()).unwrap();
+                            let answer = stats_answer(&request);
+                            log.lock().unwrap().push(request);
+                            if let Some(answer) = answer
+                                && socket.send(Message::Text(answer.into())).await.is_err()
+                            {
+                                return;
+                            }
+                            if until_asked {
+                                asked = true;
+                                break;
+                            }
+                        }
+                    }
                     Ok(())
                 }
             };
@@ -771,6 +842,9 @@ pub(super) fn run_phoenix_with_api(
         // A test that sets a limit passes it in `vars`, after these.
         ("PHOENIX_BOOK_MAX_AGE_SECONDS", None),
         ("PHOENIX_BOOK_AFTER_TRADE_SECONDS", None),
+        ("PHOENIX_EVENTS_FLUSH_SECONDS", None),
+        ("PHOENIX_STATS_SILENCE_SECONDS", None),
+        ("PHOENIX_ANCHOR_REQUEST_GAP_MS", None),
     ];
     all.extend_from_slice(vars);
     let default_segments = !vars.iter().any(|(name, _)| *name == "SEGMENT_SECONDS");
@@ -1286,7 +1360,8 @@ fn pings_alone_do_not_keep_the_recorder_alive() {
     );
 }
 
-/// A non-crypto or unlisted market is refused before anything connects.
+/// A market of an unrecorded asset class (FX, none given) or an unlisted
+/// market is refused before anything connects.
 #[test]
 fn a_market_of_an_unrecorded_asset_class_is_refused_at_startup() {
     let runtime = tokio::runtime::Runtime::new().unwrap();

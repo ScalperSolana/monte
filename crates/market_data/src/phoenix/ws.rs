@@ -59,6 +59,16 @@ impl Channel {
         .to_string()
     }
 
+    /// The `marketStatsV2` unsubscribe of the stream naming exactly
+    /// `symbols` (Rise SDK `ClientMessage::Unsubscribe`).
+    pub(super) fn stats_unsubscribe_message(symbols: &[String]) -> String {
+        json!({
+            "type": "unsubscribe",
+            "subscription": {"channel": "marketStatsV2", "symbols": symbols},
+        })
+        .to_string()
+    }
+
     /// The subscribe request. The book channel names its market `coin`, the
     /// trades channel `symbol` (Rise SDK 0.21.2 `SubscriptionRequest`).
     pub(super) fn subscribe_message(self, symbol: &str) -> String {
@@ -170,6 +180,25 @@ pub(super) async fn subscribe_stats(ws: &mut RecorderWebSocket, symbols: &[Strin
     .with_context(|| {
         format!(
             "failed to subscribe {VENUE} marketStatsV2 for {}",
+            symbols.join(",")
+        )
+    })
+}
+
+/// Send a `marketStatsV2` unsubscribe naming exactly `symbols`: it stops
+/// the stream of the subscribe that named the same markets, and nothing
+/// else. Phoenix acks it whatever it names.
+pub(super) async fn unsubscribe_stats(
+    ws: &mut RecorderWebSocket,
+    symbols: &[String],
+) -> Result<()> {
+    ws.send(Message::Text(
+        Channel::stats_unsubscribe_message(symbols).into(),
+    ))
+    .await
+    .with_context(|| {
+        format!(
+            "failed to unsubscribe {VENUE} marketStatsV2 for {}",
             symbols.join(",")
         )
     })

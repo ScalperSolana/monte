@@ -1258,6 +1258,8 @@ class DeploymentServicesTests(unittest.TestCase):
                 "Environment=SEGMENT_SECONDS=900",
                 "Restart=always",
                 "KillSignal=SIGINT",
+                # Its writers finalize every market's segments at the stop.
+                "TimeoutStopSec=180",
             ):
                 self.assertIn(f"\n{line}\n", unit)
             self.assertEqual(
@@ -1354,6 +1356,38 @@ class DeploymentServicesTests(unittest.TestCase):
                 sorted(path.name for path in instruments_dir.iterdir()),
                 ["coinbase.json", "kuru2.json"],
             )
+
+    def test_only_phoenix_waits_longer_for_its_recorder_to_stop(self) -> None:
+        # Phoenix finalizes every market's segments at the stop, which took
+        # over a minute on throttled storage; every other recorder keeps 60 s.
+        config = DeploymentConfig.from_dict(
+            {
+                "repo_path": "/srv/monte", "colo": "fal",
+                "recorders": [
+                    {
+                        "name": "phoenix",
+                        "binary": "phoenix_recorder",
+                        "instruments": [{"symbol": "SOL"}],
+                    },
+                    {
+                        "name": "coinbase",
+                        "binary": "coinbase_recorder",
+                        "instruments": [{"product_id": "MON-USD"}],
+                    },
+                    {
+                        "name": "kuru2",
+                        "binary": "kuru2_recorder",
+                        "instruments": [{"market_address": "0xc9de"}],
+                    },
+                ],
+            }
+        )
+        phoenix, coinbase, kuru2 = config.recorders
+        self.assertIn("\nTimeoutStopSec=180\n", recorder_unit(config, phoenix))
+        for service in (coinbase, kuru2):
+            unit = recorder_unit(config, service)
+            self.assertIn("\nTimeoutStopSec=60\n", unit)
+            self.assertEqual(unit.count("TimeoutStopSec="), 1)
 
     def test_an_entry_may_name_its_market_in_a_comment(self) -> None:
         recorder = {"name": "kuru2", "binary": "kuru2_recorder"}

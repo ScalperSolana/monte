@@ -13,8 +13,14 @@
 //! until the new writer has written a row. A failure in the run's last
 //! release or close is final: it is reported as such, and no new writer is
 //! tried.
+//!
+//! A run's last segment of each side stream ends where the feed stopped, as
+//! the events stream's does (see [`super::events_writer`]).
 
 use super::config::MarketConfig;
+#[cfg(test)]
+use super::events_writer::slow_close;
+use super::events_writer::{FeedStop, close_at_feed_stop};
 use super::stats_coverage::{ALERT_EVERY, backoff};
 use super::writer_spec;
 use crate::background_avro_writer::{BackgroundAvroWriter, BackgroundAvroWriterBackend};
@@ -42,9 +48,9 @@ pub(super) enum Flush {
     /// killed process would otherwise lose since its segment opened.
     EveryRow,
     /// At the first rotation check (once a second) at least this long after
-    /// the last flush: one Avro block per flush, so a stream of about a row
-    /// a second still compresses, and a killed process loses at most this
-    /// long of rows.
+    /// the last flush, on the clock the checks carry: one Avro block per
+    /// flush, so a stream of about a row a second still compresses, and a
+    /// killed process loses about this long of rows.
     After(Duration),
 }
 
@@ -55,7 +61,10 @@ pub(super) trait StreamRow: Send + 'static {
     const STREAM: &'static str;
     /// The writer thread's label in its own errors.
     const LABEL: &'static str;
-    const FLUSH: Flush;
+    /// How the writer thread writes the stream's rows through, given the
+    /// run's timed flush interval (`PHOENIX_EVENTS_FLUSH_SECONDS`, None
+    /// when that is off).
+    fn flush(timed: Option<Duration>) -> Flush;
     fn received_ns(&self) -> i64;
     fn to_avro(&self) -> Value;
 }
@@ -65,6 +74,8 @@ pub(super) trait StreamRow: Send + 'static {
 struct Flushing {
     writer: RotatingAvroWriter,
     flush: Flush,
+    stop: FeedStop,
+    last_row_ns: Option<i64>,
     /// Rows written through to the file.
     written: Arc<AtomicU64>,
     /// Rows appended since the last flush.
@@ -93,6 +104,7 @@ impl BackgroundAvroWriterBackend for Flushing {
             anyhow::bail!("injected write failure in {}", self.dir.display());
         }
         self.writer.append(timestamp_ns, value)?;
+        self.last_row_ns = self.last_row_ns.max(Some(timestamp_ns));
         self.unflushed += 1;
         if self.flush == Flush::EveryRow {
             self.flush(timestamp_ns)?;
@@ -101,7 +113,9 @@ impl BackgroundAvroWriterBackend for Flushing {
     }
 
     fn close(&mut self) -> Result<()> {
-        self.writer.close()?;
+        #[cfg(test)]
+        slow_close(&self.dir);
+        close_at_feed_stop(&mut self.writer, &self.stop, self.last_row_ns)?;
         // Closing finalizes the file: its rows are written.
         self.written
             .fetch_add(std::mem::take(&mut self.unflushed), Ordering::Relaxed);
@@ -128,6 +142,11 @@ pub(super) struct StreamSpec {
     pub(super) data_dir: PathBuf,
     pub(super) market: MarketConfig,
     pub(super) segment_duration: Option<Duration>,
+    /// Where the run's feed stopped, once it has.
+    pub(super) stop: FeedStop,
+    /// The run's timed flush interval, None when it is off (see
+    /// [`StreamRow::flush`]).
+    pub(super) timed_flush: Option<Duration>,
 }
 
 impl StreamSpec {
@@ -148,7 +167,9 @@ impl StreamSpec {
                 recording_start_ns,
                 self.segment_duration,
             )),
-            flush: R::FLUSH,
+            flush: R::flush(self.timed_flush),
+            stop: self.stop.clone(),
+            last_row_ns: None,
             written: Arc::clone(&written),
             unflushed: 0,
             // The first rows are flushed at the first check after them.

@@ -422,6 +422,19 @@ def wallet_lock_tmpfiles(config: DeploymentConfig) -> str:
     return f"d {WALLET_LOCK_DIR} 0700 {config.user} {config.group} -\n"
 
 
+# How long systemd waits after SIGINT, while a recorder finalizes its open
+# segments, before it kills the recorder and leaves them to recovery at the
+# next start, which loses the rows still in memory.
+DEFAULT_RECORDER_STOP_TIMEOUT_SECONDS = 60
+
+# Recorders given longer. Phoenix drains every market's writer queue and
+# finalizes its events, funding and mark segments at the stop; on storage
+# that stalled each write for 2 s, one segment's close took over a minute.
+RECORDER_STOP_TIMEOUT_SECONDS: dict[str, int] = {
+    "phoenix_recorder": 180,
+}
+
+
 def recorder_unit(config: DeploymentConfig, service: RecorderService) -> str:
     lines = [
         "[Unit]",
@@ -453,7 +466,12 @@ def recorder_unit(config: DeploymentConfig, service: RecorderService) -> str:
             "Restart=always",
             "RestartSec=5",
             "KillSignal=SIGINT",
-            "TimeoutStopSec=60",
+            "TimeoutStopSec="
+            + str(
+                RECORDER_STOP_TIMEOUT_SECONDS.get(
+                    service.binary, DEFAULT_RECORDER_STOP_TIMEOUT_SECONDS
+                )
+            ),
             "LimitNOFILE=1048576",
             cpu_weight_line(RECORDER_CPU_WEIGHT),
             "",

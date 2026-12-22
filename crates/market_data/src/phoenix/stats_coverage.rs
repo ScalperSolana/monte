@@ -14,8 +14,10 @@
 //! - **Refused:** an `error` frame or an ack with a status other than
 //!   `subscribed` named it (or, naming no market, answered its request).
 //! - **Timed out:** its request was not acked within the handshake time.
+//! - **Silent:** it was subscribed, then sent no entry for the silence
+//!   limit (two minutes; see [`silence`]).
 //!
-//! A market that is missing, refused or timed out is uncovered: none of its
+//! A market that is missing, refused, timed out or silent is uncovered: none of its
 //! funding rows are written, its REST anchors included, so no hour of it
 //! reads as covered. It is asked for again on its own, in a subscribe naming
 //! only the uncovered markets (a second subscribe on the open socket works,
@@ -23,7 +25,13 @@
 //! a back-off of 30 s doubling to a cap of 15 minutes. One request is
 //! outstanding at a time, and an ack is matched to it by the markets it
 //! names. An ack naming a market that is not pending (a late ack) still
-//! subscribes it.
+//! subscribes it. A market that has gone silent is asked for alone from
+//! then on, and its entries are taken only from that request's stream (see
+//! [`silence`]).
+
+mod silence;
+
+pub(super) use silence::{Accept, stream_tag};
 
 use super::parse::WireAck;
 use super::ws::HANDSHAKE_TIMEOUT;
@@ -61,6 +69,7 @@ pub(super) enum StatsState {
     Missing,
     Refused,
     TimedOut,
+    Silent,
 }
 
 impl StatsState {
@@ -71,6 +80,7 @@ impl StatsState {
             Self::Missing => "missing from the ack",
             Self::Refused => "refused",
             Self::TimedOut => "not acked in time",
+            Self::Silent => "silent",
         }
     }
 }
@@ -111,6 +121,19 @@ struct Market {
     uncovered_before: Duration,
     retries: u32,
     retry_at: Option<Instant>,
+    /// When its last entry was taken, or it was last covered.
+    heard_at: Instant,
+    /// Covered by an entry, or by an ack before it ever went silent: an
+    /// ack of a silent market's retry proves nothing until entries come.
+    proven: bool,
+    /// What its silences did (see [`silence`]).
+    silence: silence::MarketSilence,
+}
+
+impl Market {
+    fn is_covered(&self) -> bool {
+        self.state == StatsState::Subscribed && self.proven
+    }
 }
 
 struct Request {
@@ -127,6 +150,13 @@ pub(super) struct StatsCoverage {
     /// this lasts too long, so that a restart subscribes again.
     none_since: Option<Instant>,
     last_alert: Option<Instant>,
+    /// How long a subscribed market may send no entry.
+    silence_limit: Duration,
+    /// When the first subscribe was sent.
+    started: Instant,
+    /// Streams no market takes entries from any more, to unsubscribe
+    /// before the next subscribe is sent.
+    unsubscribe: Vec<Vec<String>>,
 }
 
 impl StatsCoverage {
@@ -145,6 +175,9 @@ impl StatsCoverage {
                     uncovered_before: Duration::ZERO,
                     retries: 0,
                     retry_at: None,
+                    heard_at: now,
+                    proven: false,
+                    silence: silence::MarketSilence::default(),
                 })
                 .collect(),
             outstanding: Some(Request {
@@ -153,7 +186,16 @@ impl StatsCoverage {
             }),
             none_since: None,
             last_alert: None,
+            silence_limit: super::config::DEFAULT_STATS_SILENCE,
+            started: now,
+            unsubscribe: Vec::new(),
         }
+    }
+
+    /// The same, with `limit` as the silence limit.
+    pub(super) fn silent_after(mut self, limit: Duration) -> Self {
+        self.silence_limit = limit;
+        self
     }
 
     fn find(&self, symbol: &str) -> Option<usize> {
@@ -162,19 +204,22 @@ impl StatsCoverage {
             .position(|market| market.symbol == symbol)
     }
 
+    #[cfg(test)]
     pub(super) fn state(&self, symbol: &str) -> Option<StatsState> {
         self.find(symbol).map(|index| self.markets[index].state)
     }
 
     /// Whether `symbol`'s funding is recorded: its stats are subscribed.
+    /// A silent market whose retry is acked is not, until an entry comes.
     pub(super) fn is_covered(&self, symbol: &str) -> bool {
-        self.state(symbol) == Some(StatsState::Subscribed)
+        self.find(symbol)
+            .is_some_and(|index| self.markets[index].is_covered())
     }
 
+    /// Whether some market's funding is recorded: subscribed, and acked
+    /// before it ever went silent or with an entry taken since.
     pub(super) fn any_covered(&self) -> bool {
-        self.markets
-            .iter()
-            .any(|market| market.state == StatsState::Subscribed)
+        self.markets.iter().any(Market::is_covered)
     }
 
     /// How long no market has been subscribed, counted from the first
@@ -184,11 +229,25 @@ impl StatsCoverage {
             .map(|since| now.saturating_duration_since(since))
     }
 
-    fn cover(&mut self, index: usize, how: &'static str, now: Instant) {
+    /// Cover the market at `index`: `by_entry` when one of its entries was
+    /// taken, not an ack.
+    fn cover(&mut self, index: usize, how: &'static str, now: Instant, by_entry: bool) {
         let market = &mut self.markets[index];
         market.state = StatsState::Subscribed;
         market.covered_by = Some(how);
         market.retry_at = None;
+        market.heard_at = now;
+        market.proven = false;
+        if by_entry || !market.silence.alone {
+            self.prove(index, now);
+        }
+    }
+
+    /// The covered market at `index` has its funding recorded again: its
+    /// uncovered spell ends.
+    fn prove(&mut self, index: usize, now: Instant) {
+        let market = &mut self.markets[index];
+        market.proven = true;
         if let Some(since) = market.uncovered_since.take() {
             market.uncovered_before += now.saturating_duration_since(since);
         }
@@ -256,6 +315,12 @@ impl StatsCoverage {
     pub(super) fn on_ack(&mut self, ack: &WireAck<'_>, now: Instant) -> Vec<Change> {
         let set = ack.subscription.symbol_set().unwrap_or_default();
         let named: Vec<&str> = set.split(',').filter(|name| !name.is_empty()).collect();
+        // The answer to an unsubscribe, whatever it names: it proves nothing.
+        if &*ack.status == "unsubscribed" {
+            return vec![Change::Noted(format!(
+                "a marketStatsV2 unsubscribed ack for {set}"
+            ))];
+        }
         if &*ack.status != "subscribed" {
             let reason = format!("marketStatsV2 subscription status {:?}", &*ack.status);
             return self.refuse(&named, &reason, now).into_iter().collect();
@@ -294,7 +359,7 @@ impl StatsCoverage {
                 continue;
             }
             let how = if answers { "acked" } else { "acked late" };
-            self.cover(index, how, now);
+            self.cover(index, how, now, false);
             if answers {
                 on_time.push(self.markets[index].symbol.clone());
             } else {
@@ -368,20 +433,39 @@ impl StatsCoverage {
         self.uncover(&indexes, StatsState::Refused, reason, now)
     }
 
-    /// An entry for `symbol` arrived. A market that was not subscribed is
-    /// now: its stats are flowing. Returned as a change when it had been
-    /// uncovered, so its chain starts again; a market whose entries came
-    /// before its first ack has nothing to start again.
-    pub(super) fn on_entry(&mut self, symbol: &str, now: Instant) -> Option<Change> {
+    /// An entry for `symbol` was taken, from the stream `tag` (see
+    /// [`Self::accepts`]). A market that was not subscribed is now: its
+    /// stats are flowing. Returned as a change when it had been uncovered,
+    /// so its chain starts again; a market whose entries came before its
+    /// first ack has nothing to start again.
+    pub(super) fn on_entry(
+        &mut self,
+        symbol: &str,
+        tag: Option<&str>,
+        now: Instant,
+    ) -> Option<Change> {
         let index = self.find(symbol)?;
-        let market = &self.markets[index];
+        let started = self.started;
+        let market = &mut self.markets[index];
+        market.heard_at = now;
+        if tag.is_some() {
+            market.silence.last_tag = tag.map(str::to_owned);
+        }
+        if market.silence.alone && !market.is_covered() {
+            market
+                .silence
+                .recovered(now.saturating_duration_since(started));
+        }
         if market.state == StatsState::Subscribed {
+            if !market.proven {
+                self.prove(index, now);
+            }
             return None;
         }
         let first_request = market.state == StatsState::Pending
             && market.uncovered_since.is_none()
             && market.uncovered_before.is_zero();
-        self.cover(index, "its entries arrived without an ack", now);
+        self.cover(index, "its entries arrived without an ack", now, true);
         (!first_request).then(|| Change::Covered {
             symbols: vec![symbol.to_owned()],
             how: "its entries arrived without an ack",
@@ -392,7 +476,7 @@ impl StatsCoverage {
     /// return the markets to ask for again now, if any. The caller sends one
     /// subscribe naming exactly those.
     pub(super) fn tick(&mut self, now: Instant) -> (Vec<Change>, Option<Vec<String>>) {
-        let mut changes = Vec::new();
+        let mut changes: Vec<Change> = self.check_silence(now).into_iter().collect();
         if let Some(request) = &self.outstanding
             && now.saturating_duration_since(request.sent_at) > HANDSHAKE_TIMEOUT
         {
@@ -407,13 +491,17 @@ impl StatsCoverage {
         if self.outstanding.is_some() {
             return (changes, None);
         }
-        let due: Vec<usize> = (0..self.markets.len())
+        let mut due: Vec<usize> = (0..self.markets.len())
             .filter(|&index| {
                 let market = &self.markets[index];
                 !matches!(market.state, StatsState::Subscribed | StatsState::Pending)
                     && market.retry_at.is_some_and(|at| at <= now)
             })
             .collect();
+        // A market that has gone silent is asked for on its own.
+        if let Some(&alone) = due.iter().find(|&&index| self.markets[index].silence.alone) {
+            due = vec![alone];
+        }
         if due.is_empty() {
             return (changes, None);
         }
@@ -422,11 +510,13 @@ impl StatsCoverage {
             market.state = StatsState::Pending;
             market.retries += 1;
             market.retry_at = None;
+            market.acked = false;
         }
         let symbols: Vec<String> = due
             .iter()
             .map(|&index| self.markets[index].symbol.clone())
             .collect();
+        self.move_streams(&due);
         self.outstanding = Some(Request {
             symbols: symbols.clone(),
             sent_at: now,
@@ -444,6 +534,7 @@ impl StatsCoverage {
                 let since = market.uncovered_since?;
                 let retry = match (market.state, market.retry_at) {
                     (StatsState::Pending, _) => "a retry awaiting its ack".to_owned(),
+                    (StatsState::Subscribed, _) => "its retry acked, no entry yet".to_owned(),
                     (_, Some(at)) => format!(
                         "next retry in {}s",
                         at.saturating_duration_since(now).as_secs()
@@ -484,6 +575,9 @@ impl StatsCoverage {
                     .uncovered_since
                     .map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
                 let total = (market.uncovered_before + current).as_secs();
+                if market.silence.silences > 0 {
+                    return Some(self.silence_report(market, total));
+                }
                 if market.state == StatsState::Subscribed {
                     return (market.retries > 0 || !market.uncovered_before.is_zero()).then(|| {
                         format!(

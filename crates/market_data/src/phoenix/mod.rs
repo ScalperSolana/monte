@@ -19,26 +19,29 @@
 //! price and open interest beside them, go to a third,
 //! `phoenix/mark/<SYMBOL>USDCP/`, a row each time the mark, its slot or the
 //! oracle changes (see [`mark`]); an entry's mark is read apart from its
-//! funding, so one never stops the other. Both side streams are archived
+//! funding, so one never stops the other (an entry the stats stream filter
+//! ignores writes its mark and no funding). Both side streams are archived
 //! only, never published on NATS, and never stop the recorder or feed its
 //! data-silence limit: a market whose funding or mark writer fails is
 //! degraded in that stream alone and gets a new writer after a back-off
 //! (see [`stream_writer`]).
 //!
 //! Markets are resolved at startup from Phoenix's REST market list
-//! (`monte_venues::phoenix::fetch_definitions`), for crypto, equity and
-//! commodity perpetuals. The recorder exits with an error, finalizing its open
-//! segments, when the socket ends, sends an `error` frame or a channel it
-//! did not subscribe, leaves a book or trades subscription unacked, goes
-//! silent, or sends a trade whose sequence number does not follow the last
-//! one on that connection. A market whose `marketStatsV2` subscription is
-//! refused, left out of the ack or not acked in time has no funding recorded
-//! and is asked for again on its own instead (see [`stats_coverage`]). A book image whose `(slot, slotIndex)` steps back is dropped
-//! and counted; a crossed one, or one with a level that cannot be read or
-//! is off the grid, is archived and published as an empty book for its
-//! market alone, so consumers unseed until the next image. So is a book
-//! gone stale: no accepted image for its limit, or a trade no image follows
-//! (see [`book_freshness`]). A trade that cannot be read still stops the
+//! (`monte_venues::phoenix::fetch_definitions`); crypto, equity and
+//! commodity markets are recorded, any other is refused. The recorder exits
+//! with an error, finalizing its open segments, when the socket ends, sends
+//! an `error` frame or a channel it did not subscribe, leaves a book or
+//! trades subscription unacked, goes silent, or sends a trade whose
+//! sequence number does not follow the last one on that connection. A
+//! market whose `marketStatsV2` subscription is refused, left out of the
+//! ack, not acked in time or goes silent has no funding recorded and is
+//! asked for again on its own instead (see [`stats_coverage`]). A book
+//! image whose `(slot, slotIndex)` steps back is dropped and counted; a
+//! crossed one, or one with a level that cannot be read or is off the grid,
+//! is archived and published as an empty book for its market alone, so
+//! consumers unseed until the next image. So is a book gone stale: no
+//! accepted image for its limit, or a trade no image follows (see
+//! [`book_freshness`]). A trade that cannot be read still stops the
 //! recorder: trades are not resent, so one is never dropped silently.
 //!
 //! Thin markets send nothing while their book is still (ORCA went 47.5 s in
@@ -52,6 +55,7 @@
 mod book_freshness;
 mod book_order;
 pub(crate) mod config;
+mod events_writer;
 mod funding;
 mod funding_writer;
 mod mark;
@@ -59,6 +63,7 @@ mod parse;
 mod record;
 mod rest_hold;
 mod stats_coverage;
+mod stats_record;
 mod stream_writer;
 mod ws;
 
@@ -69,6 +74,8 @@ mod book_tests;
 #[cfg(test)]
 mod coverage_tests;
 #[cfg(test)]
+mod events_writer_tests;
+#[cfg(test)]
 mod freshness_tests;
 #[cfg(test)]
 mod funding_tests;
@@ -76,6 +83,8 @@ mod funding_tests;
 mod mark_tests;
 #[cfg(test)]
 mod outage_tests;
+#[cfg(test)]
+mod silence_tests;
 #[cfg(test)]
 mod tests;
 
@@ -86,14 +95,15 @@ use crate::live_publish::{
 };
 use crate::recorder_common::{ShutdownSignal, now_timestamp_ns, rest_client};
 use crate::recorder_websocket::{DEFAULT_SILENCE_LIMIT, drain_ready_frames};
-use crate::rotating_writer::{RotatingAvroWriter, RotatingWriterSpec};
+use crate::rotating_writer::RotatingWriterSpec;
 use anyhow::{Context, Result, bail};
 use apache_avro::{Codec, Schema};
 use book_freshness::{BookFreshness, BookLimits};
 use book_order::BookOrder;
 use config::{Config, MarketConfig};
 use dotenvy::dotenv;
-use funding::{AnchorCounters, AnchorPolicy, FundingTracker, RowKind, StatsEntry};
+use events_writer::FeedStop;
+use funding::{AnchorCounters, AnchorPolicy, FundingTracker};
 use funding_writer::{FundingSpec, FundingWriter};
 use futures_util::StreamExt;
 use mark::{MarkTracker, MarkWriter};
@@ -109,11 +119,6 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant, interval, sleep_until};
 use ws::Subscriptions;
-
-/// How long a market may send no stats entry before the recorder warns:
-/// stats come about once a second, so this is a stall of the market's
-/// funding, which the book's data-silence limit does not see.
-const STATS_SILENCE: Duration = Duration::from_secs(120);
 
 /// How long one market may send no frame at all while the socket carries
 /// others' before the recorder warns. The thinnest market recorded (ORCA)
@@ -215,8 +220,6 @@ struct MarketRuntime {
     /// rows held until the read is published.
     mark: MarkWriter,
     mark_tracker: MarkTracker,
-    /// When this market's last stats entry came.
-    stats_watch: SilenceWatch,
     /// When this market's last frame came, accepted or not.
     data_watch: SilenceWatch,
     /// When its last accepted image and valid trade came, and whether its
@@ -260,30 +263,6 @@ fn writer_spec(
     }
 }
 
-fn new_background(
-    schema: &'static Schema,
-    codec: Codec,
-    data_dir: PathBuf,
-    market: &MarketConfig,
-    recording_start_ns: i64,
-    segment_duration: Option<Duration>,
-) -> Result<BackgroundAvroWriter> {
-    let writer = RotatingAvroWriter::new(writer_spec(
-        "events",
-        schema,
-        codec,
-        data_dir,
-        market,
-        recording_start_ns,
-        segment_duration,
-    ));
-    BackgroundAvroWriter::spawn(
-        VENUE,
-        format!("phoenix-avro-{}", market.instrument_symbol),
-        writer,
-    )
-}
-
 struct App {
     config: Config,
     markets: Vec<MarketRuntime>,
@@ -307,6 +286,8 @@ struct App {
     /// Anchors not written because their market's stats were not
     /// subscribed.
     uncovered_anchors: u64,
+    /// Where every writer's last segment of the run ends.
+    feed_stop: FeedStop,
 }
 
 impl App {
@@ -319,6 +300,7 @@ impl App {
         let publisher = BestEffortNatsPublisher::from_env("phoenix-market-data-writer");
         let recording_start_ns = now_timestamp_ns()?;
         let publisher_session_id = new_publisher_session_id("phoenix");
+        let feed_stop = FeedStop::default();
         let markets = config
             .markets
             .iter()
@@ -334,13 +316,12 @@ impl App {
                             &publisher_session_id,
                         ),
                     ),
-                    writer: new_background(
+                    writer: events_writer::spawn(
+                        &config,
                         schema,
-                        config.avro_codec.codec(),
-                        config.data_dir.clone(),
                         market,
                         recording_start_ns,
-                        config.segment_duration,
+                        &feed_stop,
                     )?,
                     books: BookOrder::default(),
                     last_trade: None,
@@ -353,6 +334,8 @@ impl App {
                             data_dir: config.data_dir.clone(),
                             market: market.clone(),
                             segment_duration: config.segment_duration,
+                            stop: feed_stop.clone(),
+                            timed_flush: config.events_flush,
                         },
                         recording_start_ns,
                     )?,
@@ -364,11 +347,12 @@ impl App {
                             data_dir: config.data_dir.clone(),
                             market: market.clone(),
                             segment_duration: config.segment_duration,
+                            stop: feed_stop.clone(),
+                            timed_flush: config.events_flush,
                         },
                         recording_start_ns,
                     )?,
                     mark_tracker: MarkTracker::default(),
-                    stats_watch: SilenceWatch::new(Instant::now()),
                     data_watch: SilenceWatch::new(Instant::now()),
                     freshness: BookFreshness::new(BookLimits {
                         max_age: config.book_max_age.of(&market.venue_symbol),
@@ -396,6 +380,7 @@ impl App {
             bad_marks: 0,
             stats: None,
             uncovered_anchors: 0,
+            feed_stop,
         })
     }
 
@@ -422,7 +407,10 @@ impl App {
             .iter()
             .map(|market| market.config.venue_symbol.clone())
             .collect();
-        let policy = AnchorPolicy::default();
+        let mut policy = AnchorPolicy::default();
+        if let Some(gap) = self.config.anchor_request_gap {
+            policy.request_gap = gap;
+        }
         self.anchor_task = Some(tokio::spawn(funding::poll_anchors(
             funding::http_fetch(
                 rest_client(VENUE)?,
@@ -451,6 +439,10 @@ impl App {
 
     async fn run(mut self) -> Result<()> {
         let result = self.run_loop().await;
+        // The run's last segments end here, however long closing them takes.
+        if let Ok(stopped_ns) = now_timestamp_ns() {
+            self.feed_stop.set(stopped_ns);
+        }
         if let Some(task) = self.anchor_task.take() {
             task.abort();
         }
@@ -460,7 +452,7 @@ impl App {
             market.mark.begin_exit();
         }
         let flush_result = self.flush_all();
-        let close_result = self.close_writers();
+        let close_result = events_writer::close_all(&mut self.markets);
         for market in &self.markets {
             if let Some(line) = record::freshness_report(market) {
                 eprintln!("{line}");
@@ -524,11 +516,12 @@ impl App {
             .iter()
             .map(|market| market.tracker.conflicts())
             .sum();
-        let silences: u64 = self
-            .markets
-            .iter()
-            .map(|market| market.stats_watch.silences)
-            .sum();
+        let (silences, silence_limit) = self
+            .stats
+            .as_ref()
+            .map_or((0, self.config.stats_silence), |stats| {
+                (stats.silences(), stats.silence_limit())
+            });
         let [unslotted, unindexed, unordered] = self
             .markets
             .iter()
@@ -539,7 +532,7 @@ impl App {
         eprintln!(
             "{VENUE} funding: {} unreadable marketStatsV2 frames or entries, {stepped_back} entries skipped for stepping back, {unslotted} without a slot and {unindexed} without a slotIndex ({unordered} taken in the order they came), {duplicates} exact duplicates ignored, {conflicts} conflicting counters skipped, {stalls} chains broken by a stall, {silences} stats silences over {}s, {} anchors of uncovered markets not written; anchor requests failed {}, rate limited {}, gave up chasing {}, non-hourly intervals {}",
             self.bad_stats,
-            STATS_SILENCE.as_secs(),
+            silence_limit.as_secs(),
             self.uncovered_anchors,
             counters.failures.load(Ordering::Relaxed),
             counters.rate_limited.load(Ordering::Relaxed),
@@ -575,7 +568,9 @@ impl App {
             .map(|market| market.config.venue_symbol.clone())
             .collect();
         self.subscriptions = Some(Subscriptions::subscribe(&mut ws, &symbols).await?);
-        self.stats = Some(StatsCoverage::sent(&symbols, Instant::now()));
+        self.stats = Some(
+            StatsCoverage::sent(&symbols, Instant::now()).silent_after(self.config.stats_silence),
+        );
         self.last_data = Instant::now();
 
         let stop_at = self
@@ -590,7 +585,11 @@ impl App {
                 _ = rotate_tick.tick() => {
                     self.check_liveness(last_message)?;
                     self.unseed_stale_books()?;
-                    if let Some(symbols) = self.check_stats()? {
+                    if let Some((unsubscribe, symbols)) = self.check_stats()? {
+                        for old in unsubscribe {
+                            eprintln!("{VENUE} funding: unsubscribing marketStatsV2 of {}, a stream no market takes entries from now", old.join(", "));
+                            ws::unsubscribe_stats(&mut ws, &old).await?;
+                        }
                         eprintln!(
                             "{VENUE} funding: asking Phoenix again for marketStatsV2 of {}",
                             symbols.join(", ")
@@ -635,8 +634,8 @@ impl App {
     /// [`DEFAULT_SILENCE_LIMIT`]; Phoenix pings every 30 s. Pings alone do
     /// not keep it alive for longer than the data silence limit, and every
     /// book and trades subscription must be acked within the handshake
-    /// timeout. One market gone quiet while others send, or a market's
-    /// stats gone quiet, is warned about, never fatal.
+    /// timeout. One market gone quiet while others send is warned about,
+    /// never fatal (a market's stats gone quiet: see [`stats_coverage`]).
     fn check_liveness(&mut self, last_message: Instant) -> Result<()> {
         if last_message.elapsed() > DEFAULT_SILENCE_LIMIT {
             bail!(
@@ -666,37 +665,25 @@ impl App {
                 );
             }
         }
-        if let Some(stats) = &self.stats {
-            for market in &mut self.markets {
-                if stats.is_covered(&market.config.venue_symbol)
-                    && market.stats_watch.went_silent(now, STATS_SILENCE)
-                    && worth_logging(market.stats_watch.silences)
-                {
-                    eprintln!(
-                        "{VENUE} funding: WARNING: no marketStatsV2 entry for {} in {}s; its funding is not being recorded ({} such silences so far)",
-                        market.config.venue_symbol,
-                        STATS_SILENCE.as_secs(),
-                        market.stats_watch.silences
-                    );
-                }
-            }
-        }
         Ok(())
     }
 
     /// Settle an overdue `marketStatsV2` request and repeat the warning for
     /// markets still uncovered; end the run when no market has been covered
     /// for [`FUNDING_RETRY`], so that a restart subscribes again. Returns
-    /// the markets to ask for again now.
-    fn check_stats(&mut self) -> Result<Option<Vec<String>>> {
+    /// the streams to unsubscribe first, and the markets to ask for again
+    /// now.
+    #[allow(clippy::type_complexity)]
+    fn check_stats(&mut self) -> Result<Option<(Vec<Vec<String>>, Vec<String>)>> {
         let now = Instant::now();
         let Some(stats) = &mut self.stats else {
             return Ok(None);
         };
         let (changes, retry) = stats.tick(now);
+        let retry = retry.map(|symbols| (stats.take_unsubscribes(), symbols));
         let alert = stats.alert(now);
         let off_for = stats.none_covered_for(now);
-        self.apply_stats_changes(changes, now);
+        self.apply_stats_changes(changes);
         if let Some(alert) = alert {
             eprintln!("{alert}");
         }
@@ -711,14 +698,13 @@ impl App {
 
     /// Log what changed in the stats subscriptions, and start a newly
     /// covered market's chain again: its first frame is a new baseline.
-    fn apply_stats_changes(&mut self, changes: Vec<Change>, now: Instant) {
+    fn apply_stats_changes(&mut self, changes: Vec<Change>) {
         for change in changes {
             match change {
                 Change::Covered { symbols, how } => {
                     for market in &mut self.markets {
                         if symbols.contains(&market.config.venue_symbol) {
                             market.tracker.break_chain();
-                            market.stats_watch = SilenceWatch::new(now);
                         }
                     }
                     eprintln!(
@@ -770,7 +756,7 @@ impl App {
                     .as_mut()
                     .context("marketStatsV2 error before any subscribe")?;
                 let changes = stats.on_error(text, now);
-                self.apply_stats_changes(changes, now);
+                self.apply_stats_changes(changes);
                 false
             }
             WireFrame::Ack(ack) if &*ack.subscription.channel == "marketStatsV2" => {
@@ -780,7 +766,7 @@ impl App {
                     .as_mut()
                     .context("subscriptionStatus before any subscribe")?;
                 let changes = stats.on_ack(&ack, now);
-                self.apply_stats_changes(changes, now);
+                self.apply_stats_changes(changes);
                 false
             }
             WireFrame::Ack(ack) => {
@@ -840,171 +826,6 @@ impl App {
             })
     }
 
-    /// Write one `marketStatsV2` frame's funding and mark rows. A frame
-    /// that cannot be read, or a market's entry that cannot, is counted and
-    /// logged, and the market's next frame writes no step. Each entry's mark
-    /// is read before its funding and apart from it: an entry without a
-    /// funding counter, or whose funding cannot be read, still writes its
-    /// mark, and a mark that cannot be read leaves the funding alone.
-    fn record_stats(&mut self, text: &str, received_ns: i64) {
-        let stats = match funding::parse_stats(text) {
-            Ok(stats) => stats,
-            Err(err) => {
-                self.bad_stats += 1;
-                if worth_logging(self.bad_stats) {
-                    eprintln!(
-                        "{VENUE} funding: skipped a marketStatsV2 frame ({} so far): {err:#}",
-                        self.bad_stats
-                    );
-                }
-                for market in &mut self.markets {
-                    market.tracker.break_chain();
-                }
-                return;
-            }
-        };
-        let segment_start = self.segment_start(received_ns);
-        for wire in &stats.stats {
-            // An entry covers a market its subscription had not.
-            let now = Instant::now();
-            if let Some(change) = self
-                .stats
-                .as_mut()
-                .and_then(|coverage| coverage.on_entry(&wire.symbol, now))
-            {
-                self.apply_stats_changes(vec![change], now);
-            }
-            let Some(market) = self
-                .markets
-                .iter_mut()
-                .find(|market| market.config.venue_symbol == *wire.symbol)
-            else {
-                self.bad_stats += 1;
-                if worth_logging(self.bad_stats) {
-                    eprintln!(
-                        "{VENUE} funding: marketStatsV2 named {:?}, which is not recorded ({} so far)",
-                        &*wire.symbol, self.bad_stats
-                    );
-                }
-                continue;
-            };
-            if let Some(lasted) = market.stats_watch.heard(Instant::now()) {
-                eprintln!(
-                    "{VENUE} funding: marketStatsV2 entries for {} resumed after {}s",
-                    market.config.venue_symbol,
-                    lasted.as_secs()
-                );
-            }
-            match market.mark_tracker.observe(
-                wire,
-                stats.slot,
-                stats.slot_index,
-                received_ns,
-                segment_start,
-                market.config.units,
-            ) {
-                Ok(row) => market.mark.hold(row),
-                Err(err) => {
-                    self.bad_marks += 1;
-                    if worth_logging(self.bad_marks) {
-                        eprintln!(
-                            "{VENUE} mark: skipped {}'s marketStatsV2 entry ({} so far): {err:#}",
-                            market.config.venue_symbol, self.bad_marks
-                        );
-                    }
-                }
-            }
-            let stalls = market.tracker.stalls();
-            let stepped_back = market.tracker.stepped_back();
-            let conflicts = market.tracker.conflicts();
-            let [unslotted, unindexed, _] = market.tracker.unkeyed();
-            let rows = StatsEntry::read(wire, stats.slot, stats.slot_index)
-                .and_then(|entry| market.tracker.on_stats(&entry, received_ns, segment_start));
-            let key = funding::ShowStatsKey(stats.slot.map(|s| s.0), stats.slot_index.map(|i| i.0));
-            let [now_unslotted, now_unindexed, _] = market.tracker.unkeyed();
-            let missing = (now_unslotted - unslotted) + (now_unindexed - unindexed);
-            if missing > 0 && worth_logging(now_unslotted + now_unindexed) {
-                eprintln!(
-                    "{VENUE} funding: {}'s marketStatsV2 entry at {key} came without a slot or slotIndex; taken in the order it came where that leaves its order unknown ({} without a slot, {} without a slotIndex so far)",
-                    market.config.venue_symbol, now_unslotted, now_unindexed
-                );
-            }
-            if market.tracker.stalls() > stalls && worth_logging(market.tracker.stalls()) {
-                eprintln!(
-                    "{VENUE} funding: {}'s marketStatsV2 entry came over {}s after the last; a counter change across the gap is written as a gap ({} so far)",
-                    market.config.venue_symbol,
-                    funding::STALE_CHAIN_NS / 1_000_000_000,
-                    market.tracker.stalls()
-                );
-            }
-            let skipped = market.tracker.stepped_back();
-            if skipped > stepped_back && worth_logging(skipped) {
-                eprintln!(
-                    "{VENUE} funding: skipped {}'s marketStatsV2 entry at (slot, slotIndex) {key}, behind the last one ({skipped} so far)",
-                    market.config.venue_symbol
-                );
-            }
-            let conflicted = market.tracker.conflicts();
-            if conflicted > conflicts && worth_logging(conflicted) {
-                eprintln!(
-                    "{VENUE} funding: {}'s marketStatsV2 entry at (slot, slotIndex) {key} has a different counter from the last one there; skipped, and the chain starts again ({conflicted} so far)",
-                    market.config.venue_symbol
-                );
-            }
-            match rows {
-                Ok(rows) => {
-                    if let Some(step) = rows.iter().find(|row| row.kind == RowKind::CumulativeStep)
-                        && let Some(steps) = &self.funding_steps
-                    {
-                        let _ = steps.send(funding::StepSeen {
-                            symbol: market.config.venue_symbol.clone(),
-                            counter: step.counter,
-                        });
-                    }
-                    market.funding.hold(rows);
-                }
-                Err(err) => {
-                    market.tracker.break_chain();
-                    self.bad_stats += 1;
-                    if worth_logging(self.bad_stats) {
-                        eprintln!(
-                            "{VENUE} funding: skipped {}'s marketStatsV2 entry ({} so far): {err:#}",
-                            market.config.venue_symbol, self.bad_stats
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    /// Write an anchor row, stamped when the recorder takes it: the task's
-    /// own arrival time could fall in a segment already closed.
-    fn record_anchor(&mut self, anchor: funding::Anchor) -> Result<()> {
-        // An uncovered market writes nothing: an anchor alone must not make
-        // its hours look covered.
-        if !self
-            .stats
-            .as_ref()
-            .is_some_and(|stats| stats.is_covered(&anchor.symbol))
-        {
-            self.uncovered_anchors += 1;
-            return Ok(());
-        }
-        let received_ns = now_timestamp_ns()?;
-        let segment_start = self.segment_start(received_ns);
-        let Some(market) = self
-            .markets
-            .iter_mut()
-            .find(|market| market.config.venue_symbol == anchor.symbol)
-        else {
-            return Ok(());
-        };
-        let rows = market.tracker.on_anchor(anchor, received_ns, segment_start);
-        market.funding.hold(rows);
-        market.funding.release();
-        Ok(())
-    }
-
     /// Publish every market's envelope and queue its rows, every market
     /// even after one fails; the first failure is returned.
     fn flush_all(&mut self) -> Result<()> {
@@ -1047,15 +868,6 @@ impl App {
             }
         }
         Ok(())
-    }
-
-    fn close_writers(&mut self) -> Result<()> {
-        on_every(&mut self.markets, |market| {
-            let closed = market.writer.close();
-            market.funding.close();
-            market.mark.close();
-            closed
-        })
     }
 }
 

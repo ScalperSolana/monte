@@ -200,19 +200,23 @@ fn retries_back_off_to_a_cap() {
 fn entries_cover_a_market_its_ack_left_out() {
     let start = Instant::now();
     let mut stats = StatsCoverage::sent(&owned(&["SOL", "BTC"]), start);
-    assert_eq!(stats.on_entry("SOL", start), None, "before the first ack");
+    assert_eq!(
+        stats.on_entry("SOL", None, start),
+        None,
+        "before the first ack"
+    );
     assert!(stats.is_covered("SOL"));
     stats.on_ack(&ack_of(&stats_ack(&["SOL"])), start);
     assert_eq!(stats.state("BTC"), Some(StatsState::Missing));
     assert_eq!(
-        stats.on_entry("BTC", start),
+        stats.on_entry("BTC", None, start),
         Some(Change::Covered {
             symbols: owned(&["BTC"]),
             how: "its entries arrived without an ack"
         })
     );
-    assert_eq!(stats.on_entry("BTC", start), None);
-    assert_eq!(stats.on_entry("ORCA", start), None, "not recorded");
+    assert_eq!(stats.on_entry("BTC", None, start), None);
+    assert_eq!(stats.on_entry("ORCA", None, start), None, "not recorded");
     assert_eq!(stats.tick(start + backoff(0)), (Vec::new(), None));
 }
 
@@ -545,6 +549,8 @@ fn a_failed_funding_writer_stays_degraded_until_a_reopened_one_writes() {
         data_dir: root.clone(),
         market,
         segment_duration: Some(Duration::from_secs(900)),
+        stop: Default::default(),
+        timed_flush: None,
     };
     let now_ns = || now_timestamp_ns().unwrap();
     let mut writer = FundingWriter::open(spec, now_ns()).unwrap();
@@ -693,6 +699,8 @@ fn a_funding_writer_that_fails_at_exit_is_not_retried() {
         data_dir: root.clone(),
         market,
         segment_duration: Some(Duration::from_secs(900)),
+        stop: Default::default(),
+        timed_flush: None,
     };
     let now_ns = || now_timestamp_ns().unwrap();
     let mut writer = FundingWriter::open(spec, now_ns()).unwrap();

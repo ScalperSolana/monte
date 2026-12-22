@@ -1,6 +1,7 @@
 //! Configuration and startup market resolution for `phoenix_recorder`.
 
 use super::book_freshness::{DEFAULT_AFTER_TRADE, DEFAULT_MAX_AGE, PerMarket};
+use super::events_writer::DEFAULT_EVENTS_FLUSH;
 use super::parse::MarketUnits;
 use crate::recorded_instruments::load_recorded;
 use crate::recorder_common::{
@@ -30,6 +31,15 @@ pub(super) const RECORDED_ASSET_CLASSES: [&str; 3] = ["crypto", "equities", "com
 /// for SOL, BTC or ETH, and up to 47.5 s seen on ORCA alone in a 30-minute capture.
 pub(super) const DEFAULT_DATA_SILENCE: Duration =
     Duration::from_secs(if cfg!(test) { 3 } else { 120 });
+
+/// How long a market whose `marketStatsV2` is subscribed may send no stats
+/// entry before it counts as silent and is asked for again on its own.
+/// About 100 times the normal gap: in two minutes of one subscription for
+/// 30 markets beside ORCA's own one-market subscription (20 Dec 2026),
+/// every frame carried an entry for each of its markets, about one a
+/// second, and no market's entries were more than 1.23 s apart on either
+/// stream, thin markets included.
+pub(super) const DEFAULT_STATS_SILENCE: Duration = Duration::from_secs(120);
 
 /// One entry in `MARKET_DATA_RECORDED_INSTRUMENTS`: the market's symbol as
 /// Phoenix spells it, `{"symbol": "SOL"}` or `{"symbol": "kBONK"}`.
@@ -76,12 +86,21 @@ pub(super) struct Config {
     pub(super) avro_codec: AvroCodecChoice,
     /// `PHOENIX_DATA_SILENCE_SECONDS`.
     pub(super) data_silence: Duration,
+    /// `PHOENIX_STATS_SILENCE_SECONDS`, or [`DEFAULT_STATS_SILENCE`].
+    pub(super) stats_silence: Duration,
     /// `PHOENIX_BOOK_MAX_AGE_SECONDS`: how long a market's book may go
     /// without an accepted image before it is unseeded.
     pub(super) book_max_age: PerMarket,
     /// `PHOENIX_BOOK_AFTER_TRADE_SECONDS`: how long a trade may go without
     /// an accepted image after it before the book is unseeded.
     pub(super) book_after_trade: PerMarket,
+    /// `PHOENIX_EVENTS_FLUSH_SECONDS`: how often a market's events rows
+    /// are flushed to its file while rows come; None (`0`) waits for a
+    /// full block.
+    pub(super) events_flush: Option<Duration>,
+    /// `PHOENIX_ANCHOR_REQUEST_GAP_MS`: the funding anchor poller's gap
+    /// between requests, or None for its default.
+    pub(super) anchor_request_gap: Option<Duration>,
     pub(super) markets: Vec<MarketConfig>,
 }
 
@@ -120,10 +139,43 @@ pub(super) fn refuse_unrecorded_asset_classes(definitions: &[MarketDefinition]) 
 
 /// `PHOENIX_DATA_SILENCE_SECONDS`, or [`DEFAULT_DATA_SILENCE`].
 fn data_silence_env() -> Result<Duration> {
-    match parse_env::<u64>("PHOENIX_DATA_SILENCE_SECONDS")? {
-        Some(0) => bail!("PHOENIX_DATA_SILENCE_SECONDS must be at least 1"),
+    silence_env("PHOENIX_DATA_SILENCE_SECONDS", DEFAULT_DATA_SILENCE)
+}
+
+/// Whole seconds, at least one, from `name`, or `default`.
+fn silence_env(name: &str, default: Duration) -> Result<Duration> {
+    match parse_env::<u64>(name)? {
+        Some(0) => bail!("{name} must be at least 1"),
         Some(seconds) => Ok(Duration::from_secs(seconds)),
-        None => Ok(DEFAULT_DATA_SILENCE),
+        None => Ok(default),
+    }
+}
+
+/// `PHOENIX_EVENTS_FLUSH_SECONDS`, or [`DEFAULT_EVENTS_FLUSH`]; `0` turns
+/// the timed flush off.
+pub(super) fn events_flush_env() -> Result<Option<Duration>> {
+    Ok(match parse_env::<u64>("PHOENIX_EVENTS_FLUSH_SECONDS")? {
+        Some(0) => None,
+        Some(seconds) => Some(Duration::from_secs(seconds)),
+        None => Some(DEFAULT_EVENTS_FLUSH),
+    })
+}
+
+/// The most `PHOENIX_ANCHOR_REQUEST_GAP_MS` takes: 60 markets' boundary
+/// fetches still end 10 minutes into the hour that names them, inside a
+/// chase's limit.
+pub(super) const MAX_ANCHOR_REQUEST_GAP_MS: u64 = 10_000;
+
+/// `PHOENIX_ANCHOR_REQUEST_GAP_MS`, whole milliseconds up to
+/// [`MAX_ANCHOR_REQUEST_GAP_MS`] (`0` sends each anchor request as soon as
+/// the last returns), or None for the poller's default.
+pub(super) fn anchor_request_gap_env() -> Result<Option<Duration>> {
+    const NAME: &str = "PHOENIX_ANCHOR_REQUEST_GAP_MS";
+    match parse_env::<u64>(NAME)? {
+        Some(millis) if millis > MAX_ANCHOR_REQUEST_GAP_MS => {
+            bail!("{NAME} must be at most {MAX_ANCHOR_REQUEST_GAP_MS}")
+        }
+        millis => Ok(millis.map(Duration::from_millis)),
     }
 }
 
@@ -149,6 +201,9 @@ impl Config {
         let segment_duration = parse_segment_duration_env()?;
         let avro_codec = AvroCodecChoice::from_env()?;
         let data_silence = data_silence_env()?;
+        let stats_silence = silence_env("PHOENIX_STATS_SILENCE_SECONDS", DEFAULT_STATS_SILENCE)?;
+        let events_flush = events_flush_env()?;
+        let anchor_request_gap = anchor_request_gap_env()?;
 
         let symbols: Vec<String> = load_recorded::<RecordedMarket>()?
             .into_iter()
@@ -203,8 +258,11 @@ impl Config {
             segment_duration,
             avro_codec,
             data_silence,
+            stats_silence,
             book_max_age,
             book_after_trade,
+            events_flush,
+            anchor_request_gap,
             markets,
         })
     }

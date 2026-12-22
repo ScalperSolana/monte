@@ -813,9 +813,11 @@ fn the_stats_ack_names_its_markets_as_a_set() {
     for (text, state, why) in [
         (stats_ack(&[]), StatsState::Missing, "none of the markets"),
         (
-            captured_ack.replace(r#""status":"subscribed""#, r#""status":"unsubscribed""#),
+            // `unsubscribed` answers an unsubscribe: noted, not a refusal
+            // (see silence_tests).
+            captured_ack.replace(r#""status":"subscribed""#, r#""status":"rejected""#),
             StatsState::Refused,
-            "unsubscribed",
+            "rejected",
         ),
     ] {
         let mut pending = stats_only();
@@ -1380,6 +1382,7 @@ fn quick_policy() -> AnchorPolicy {
         retry_after_failure: Duration::from_millis(50),
         default_backoff: Duration::from_millis(300),
         startup_spacing: Duration::ZERO,
+        request_gap: Duration::ZERO,
         request_timeout: Duration::from_secs(2),
         hour: Duration::from_secs(3_600),
         boundary_offset: Duration::from_millis(100),
@@ -2006,6 +2009,11 @@ pub(super) struct Read {
 /// after the one before it.
 const ZERO_MARGIN_NS: i64 = 60 * NS;
 
+/// How long before an hour a step that hour names may be received: a
+/// receive clock a little behind Phoenix's. An hour names a step received
+/// from this long before it to its end, and no other.
+const NAMING_LEAD_NS: i64 = 60 * NS;
+
 /// Whether a row came from the socket: a `CumulativeStep`, or a
 /// `SegmentSeed` written from a stats frame (`chainContinues` set, or in a
 /// file from before that field, slot above 0). An anchor-written seed has
@@ -2030,18 +2038,25 @@ fn joined(before: &FundingRow, row: &FundingRow) -> bool {
 /// an observed payment, and any change across two socket rows that are not
 /// joined is a gap's total, which no interval takes. Anchors only identify
 /// intervals: an observed payment's is the first anchor showing its new
-/// counter with an interval start no earlier than the latest one an anchor
-/// before the payment showed with its old counter. An interval with no
-/// payment is a confirmed zero only when joined socket rows run from before
-/// its start to [`ZERO_MARGIN_NS`] after both its start and the first anchor
-/// naming it; otherwise it is unknown. An interval any anchor gave a
+/// counter, with an interval start no earlier than the latest one an anchor
+/// before the payment showed with its old counter, and that can name it: an
+/// hour names only a payment received from [`NAMING_LEAD_NS`] before it to
+/// its end, so a counter that comes back to a value an earlier hour's anchor
+/// showed is never named by that anchor. A payment no anchor names is
+/// unnamed, and the hours it may belong to (the one it was received in, and
+/// the next when it came within [`NAMING_LEAD_NS`] of it), named by an
+/// anchor or not, are unknown. An interval with no payment is a confirmed
+/// zero only when joined socket rows run from before its start to
+/// [`ZERO_MARGIN_NS`] after both its start and the first anchor naming it;
+/// otherwise it is unknown. An interval any anchor gave a
 /// `fundingIntervalSeconds` other than 3,600 for is unsupported. A gap
 /// lists every hour that may have settled inside it, named by an anchor or
 /// not, each unknown.
 pub(super) fn read_hours(rows: &[FundingRow]) -> Read {
     // Runs of joined socket rows, as (first, last) receive times.
     let mut runs: Vec<(i64, i64)> = Vec::new();
-    // (row index, step, counter before, counter after) of observed steps.
+    // (row index, step, counter before, counter after, receive time) of
+    // observed steps.
     let mut payments = Vec::new();
     // (counter before, counter after, receive time before, receive time after).
     let mut breaks = Vec::new();
@@ -2059,6 +2074,7 @@ pub(super) fn read_hours(rows: &[FundingRow]) -> Read {
                         row.counter - before.counter,
                         before.counter,
                         row.counter,
+                        row.received_ns,
                     ));
                 }
             }
@@ -2089,20 +2105,29 @@ pub(super) fn read_hours(rows: &[FundingRow]) -> Read {
             )
         })
         .collect();
+    let hour_ns = i64::from(FUNDING_INTERVAL_SECONDS) * NS;
+    // Whether the hour starting at `start` (Unix seconds) can name a step
+    // received at `received_ns`.
+    let names = |start: i64, received_ns: i64| {
+        (start * NS - NAMING_LEAD_NS..start * NS + hour_ns).contains(&received_ns)
+    };
     let mut read = Read::default();
     let mut observed: std::collections::BTreeMap<i64, Vec<i64>> = Default::default();
-    for (at, step, from, to) in payments {
+    let mut unnamed_at = Vec::new();
+    for (at, step, from, to, received_ns) in payments {
         let old = anchors
             .iter()
             .filter(|(anchor_at, _, counter, _)| *anchor_at < at && *counter == from)
             .map(|(_, start, _, _)| *start)
             .max();
-        match anchors
-            .iter()
-            .find(|(_, start, counter, _)| *counter == to && old.is_none_or(|old| *start >= old))
-        {
+        match anchors.iter().find(|(_, start, counter, _)| {
+            *counter == to && old.is_none_or(|old| *start >= old) && names(*start, received_ns)
+        }) {
             Some((_, start, _, _)) => observed.entry(*start).or_default().push(step),
-            None => read.unnamed.push(step),
+            None => {
+                read.unnamed.push(step);
+                unnamed_at.push(received_ns);
+            }
         }
     }
     for (_, start, _, _) in &anchors {
@@ -2131,11 +2156,21 @@ pub(super) fn read_hours(rows: &[FundingRow]) -> Read {
         };
         read.intervals.insert(*start, interval);
     }
+    // An hour that may hold a payment no anchor names is unknown, whether an
+    // anchor named it or not: it is no zero, and its total is not known.
+    for received_ns in unnamed_at {
+        for ns in [received_ns, received_ns + NAMING_LEAD_NS] {
+            let hour = ns.div_euclid(hour_ns) * hour_ns / NS;
+            let interval = read.intervals.entry(hour).or_insert(Interval::Unknown);
+            if *interval != Interval::Unsupported {
+                *interval = Interval::Unknown;
+            }
+        }
+    }
     for (from, to, after_ns, before_ns) in breaks {
         let inside = |start: i64| start * NS <= before_ns && start * NS + ZERO_MARGIN_NS > after_ns;
         // Hours on the grid that may have settled in the gap and that no
         // anchor named (the recorder was down, REST with it): unknown too.
-        let hour_ns = i64::from(FUNDING_INTERVAL_SECONDS) * NS;
         let mut hour = ((after_ns - ZERO_MARGIN_NS).div_euclid(hour_ns) + 1) * hour_ns / NS;
         while hour * NS <= before_ns {
             let named = read
@@ -2556,15 +2591,213 @@ fn a_recorder_outage_lists_the_hours_no_anchor_named() {
 }
 
 /// A step the socket saw but no anchor names (REST never answered) is
-/// reported as unnamed, not given to an hour.
+/// reported as unnamed, not given to an hour, and the hour it came in is
+/// unknown.
 #[test]
 fn a_step_no_anchor_names_is_reported_unnamed() {
     let counter = |second: i64| if second < 3_602 { 54_014 } else { 54_021 };
     let rows = record_scenario(EIGHT, every_second(2_640, 3_700, counter));
     assert!(rows.iter().any(|row| row.kind == RowKind::CumulativeStep));
     let read = read_hours(&rows);
-    assert!(read.intervals.is_empty());
+    assert_eq!(intervals(&read), [(NINE, Interval::Unknown)]);
     assert_eq!(read.unnamed, [7]);
+}
+
+/// The counter goes 100 to 107 at 09:00 and back to 100 at 10:00, and REST
+/// is down for the whole 09:00 hour, so no anchor shows 107. The -7 is
+/// 10:00's, named by the 10:00 anchor, never 08:00's, the hour of the only
+/// earlier anchor showing 100: an hour names only a step received from 60 s
+/// before it to an hour after it. 10:00 took the -7, so it is no zero. The
+/// +7 no anchor names is reported unnamed, and its hour, 09:00, is unknown.
+#[test]
+fn a_repeated_counter_is_not_named_by_an_older_hour() {
+    let hour = |n: i64| n * 3_600;
+    let counter = |second: i64| match second {
+        s if s < hour(1) + 2 => 100,
+        s if s < hour(2) + 2 => 107,
+        _ => 100,
+    };
+    let mut seen = vec![
+        (100, Seen::Anchor(EIGHT, 100)),
+        (3_000_000, Seen::Anchor(EIGHT, 100)),
+        // REST is down from 08:50 until 10:00.
+        (hour(2) * 1_000 + 5_000, Seen::Anchor(NINE + 3_600, 100)),
+        (hour(2) * 1_000 + 903_000, Seen::Anchor(NINE + 3_600, 100)),
+    ];
+    seen.extend(every_second(0, hour(2) + 1_800, counter));
+    let rows = record_scenario(EIGHT, seen);
+    let read = read_hours(&rows);
+    assert_eq!(
+        intervals(&read),
+        [
+            (EIGHT, Interval::Unknown),
+            (NINE, Interval::Unknown),
+            (NINE + 3_600, Interval::Observed(vec![-7])),
+        ],
+        "{rows:#?}"
+    );
+    assert_eq!(read.unnamed, [7]);
+    assert!(read.gaps.is_empty());
+}
+
+/// The counter goes 100, 107 at 09:00, 100 at 10:00 and 107 again at 11:00,
+/// and REST is down for the 10:00 hour. The 09:00 anchor showing 107 is an
+/// earlier hour's by 11:00: it names the first +7 only, and 11:00's own
+/// anchor names the second, so 11:00 is no zero. The -7 no anchor names is
+/// unnamed, and 10:00 is unknown.
+#[test]
+fn a_revisited_counter_is_named_in_its_own_hour() {
+    let hour = |n: i64| n * 3_600;
+    let counter = |second: i64| match second {
+        s if s < hour(1) + 2 => 100,
+        s if s < hour(2) + 2 => 107,
+        s if s < hour(3) + 2 => 100,
+        _ => 107,
+    };
+    let mut seen = vec![
+        (100, Seen::Anchor(EIGHT, 100)),
+        (hour(1) * 1_000 + 5_000, Seen::Anchor(NINE, 107)),
+        (hour(1) * 1_000 + 903_000, Seen::Anchor(NINE, 107)),
+        // REST is down from 09:15 until 11:00.
+        (hour(3) * 1_000 + 5_000, Seen::Anchor(NINE + 7_200, 107)),
+        (hour(3) * 1_000 + 903_000, Seen::Anchor(NINE + 7_200, 107)),
+    ];
+    seen.extend(every_second(0, hour(3) + 1_800, counter));
+    let rows = record_scenario(EIGHT, seen);
+    let read = read_hours(&rows);
+    assert_eq!(
+        intervals(&read),
+        [
+            (EIGHT, Interval::Unknown),
+            (NINE, Interval::Observed(vec![7])),
+            (NINE + 3_600, Interval::Unknown),
+            (NINE + 7_200, Interval::Observed(vec![7])),
+        ],
+        "{rows:#?}"
+    );
+    assert_eq!(read.unnamed, [-7]);
+    assert!(read.gaps.is_empty());
+}
+
+/// REST is down for the whole 09:00 hour while the socket runs. The +7 at
+/// 09:00 is unnamed, not given to 10:00 because 10:00's anchors show 107,
+/// and 09:00 is unknown. 10:00, where the counter did not move and the
+/// socket's chain ran across, is a confirmed zero.
+#[test]
+fn a_step_in_an_hour_rest_missed_is_unnamed_not_given_to_the_next() {
+    let hour = |n: i64| n * 3_600;
+    let counter = |second: i64| if second < hour(1) + 2 { 100 } else { 107 };
+    let mut seen = vec![
+        (100, Seen::Anchor(EIGHT, 100)),
+        (3_000_000, Seen::Anchor(EIGHT, 100)),
+        // REST is down from 08:50 until 10:00.
+        (hour(2) * 1_000 + 5_000, Seen::Anchor(NINE + 3_600, 107)),
+        (hour(2) * 1_000 + 903_000, Seen::Anchor(NINE + 3_600, 107)),
+    ];
+    seen.extend(every_second(0, hour(2) + 1_800, counter));
+    let rows = record_scenario(EIGHT, seen);
+    let read = read_hours(&rows);
+    assert_eq!(
+        intervals(&read),
+        [
+            (EIGHT, Interval::Unknown),
+            (NINE, Interval::Unknown),
+            (NINE + 3_600, Interval::ConfirmedZero),
+        ],
+        "{rows:#?}"
+    );
+    assert_eq!(read.unnamed, [7]);
+    assert!(read.gaps.is_empty());
+}
+
+/// The socket's +7 at 09:00 and REST naming 09:00 at 09:00:05 with the
+/// counter from before it, then down until 10:00 (or, with
+/// `fundingIntervalSeconds` 28,800, an hour the hourly reading does not
+/// cover). No anchor names the +7.
+fn old_counter_at_nine(nine: Seen) -> Read {
+    let hour = |n: i64| n * 3_600;
+    let counter = |second: i64| if second < hour(1) + 2 { 100 } else { 107 };
+    let mut seen = vec![
+        (100, Seen::Anchor(EIGHT, 100)),
+        (hour(1) * 1_000 + 5_000, nine),
+        (hour(2) * 1_000 + 5_000, Seen::Anchor(NINE + 3_600, 107)),
+    ];
+    seen.extend(every_second(0, hour(2) + 1_800, counter));
+    read_hours(&record_scenario(EIGHT, seen))
+}
+
+/// An hour holding a step no anchor names is unknown, not a zero, though it
+/// took no named step: here an anchor named 09:00 with the counter from
+/// before the +7.
+#[test]
+fn an_hour_holding_an_unnamed_step_is_no_zero() {
+    let read = old_counter_at_nine(Seen::Anchor(NINE, 100));
+    assert_eq!(read.intervals[&NINE], Interval::Unknown);
+    assert_eq!(read.intervals[&(NINE + 3_600)], Interval::ConfirmedZero);
+    assert_eq!(read.unnamed, [7]);
+}
+
+/// The same with an anchor giving 09:00 a non-hourly interval: the hour
+/// stays unsupported.
+#[test]
+fn an_unsupported_hour_holding_an_unnamed_step_stays_unsupported() {
+    let read = old_counter_at_nine(Seen::AnchorEvery(NINE, 100, 28_800));
+    assert_eq!(read.intervals[&NINE], Interval::Unsupported);
+    assert_eq!(read.unnamed, [7]);
+}
+
+/// An hour holding a step no anchor names is unknown, not observed with a
+/// partial total: REST is behind until 09:15 and then shows 110, after both
+/// the +7 at 09:00 and a +3 at 09:10, so the +3 is named and the +7 is not,
+/// and 09:00 is not `Observed([3])`.
+#[test]
+fn an_hour_holding_an_unnamed_step_has_no_partial_total() {
+    let hour = |n: i64| n * 3_600;
+    let counter = |second: i64| match second {
+        s if s < hour(1) + 2 => 100,
+        s if s < hour(1) + 602 => 107,
+        _ => 110,
+    };
+    let mut seen = vec![
+        (100, Seen::Anchor(EIGHT, 100)),
+        (hour(1) * 1_000 + 5_000, Seen::Anchor(EIGHT, 100)),
+        (hour(1) * 1_000 + 903_000, Seen::Anchor(NINE, 110)),
+        (hour(2) * 1_000 + 5_000, Seen::Anchor(NINE + 3_600, 110)),
+    ];
+    seen.extend(every_second(0, hour(2) + 1_800, counter));
+    let read = read_hours(&record_scenario(EIGHT, seen));
+    assert_eq!(read.intervals[&NINE], Interval::Unknown);
+    assert_eq!(read.intervals[&(NINE + 3_600)], Interval::ConfirmedZero);
+    assert_eq!(read.unnamed, [7]);
+}
+
+/// An hour names a step received up to 60 s before it (a receive clock
+/// behind Phoenix's): 59.5 s before 09:00 the +7 is 09:00's. Received 60.5 s
+/// before, it is in 08:00, which no anchor showing 107 names: it is unnamed
+/// and 08:00 unknown, and 09:00, where the counter then did not move, is a
+/// confirmed zero.
+#[test]
+fn an_hour_names_steps_from_60_s_before_it() {
+    for (step_second, expected, unnamed) in [
+        (3_540, Interval::Observed(vec![7]), vec![]),
+        (3_539, Interval::ConfirmedZero, vec![7]),
+    ] {
+        let counter = move |second: i64| if second < step_second { 100 } else { 107 };
+        let mut seen = vec![
+            (100, Seen::Anchor(EIGHT, 100)),
+            (3_000_000, Seen::Anchor(EIGHT, 100)),
+            (3_605_000, Seen::Anchor(NINE, 107)),
+        ];
+        seen.extend(every_second(2_640, 4_800, counter));
+        let rows = record_scenario(EIGHT, seen);
+        let read = read_hours(&rows);
+        assert_eq!(
+            intervals(&read),
+            [(EIGHT, Interval::Unknown), (NINE, expected)],
+            "{rows:#?}"
+        );
+        assert_eq!(read.unnamed, unnamed);
+    }
 }
 
 /// SOL's frames every second from 08:44 to `until` seconds past 08:00,
@@ -2901,6 +3134,209 @@ async fn start_up_fetches_are_spaced() {
     assert_eq!(offsets_ms(&fetches, start), [0, 1_000, 2_000]);
 }
 
+/// `n` market names, `M00` on.
+fn many_markets(n: usize) -> Vec<String> {
+    (0..n).map(|index| format!("M{index:02}")).collect()
+}
+
+/// SOL's view renamed to `symbol`, naming `start` with `counter`.
+fn named_view(symbol: &str, start: i64, counter: i64) -> JsonValue {
+    let mut view = view_at(SOL_VIEW_BEFORE, start, counter);
+    view["symbol"] = json!(symbol);
+    view
+}
+
+/// A policy whose requests go at least 20 ms apart, chasing for long enough
+/// that pacing 30 markets never runs a chase out.
+fn paced_policy() -> AnchorPolicy {
+    AnchorPolicy {
+        request_gap: Duration::from_millis(20),
+        chase_limit: Duration::from_secs(5),
+        ..quick_policy()
+    }
+}
+
+/// Every request in `fetches` began at least `gap_ms` after the one before.
+fn assert_spaced(fetches: &Fetches, gap_ms: i64) {
+    let at = times(fetches);
+    for pair in at.windows(2) {
+        assert!(
+            pair[1] - pair[0] >= gap_ms * 1_000_000,
+            "requests {} ms apart: {:?}",
+            (pair[1] - pair[0]) / 1_000_000,
+            offsets_ms(fetches, at[0])
+        );
+    }
+}
+
+/// The last anchor read for each market.
+fn last_starts(anchors: &mut tokio::sync::mpsc::UnboundedReceiver<Anchor>) -> Vec<(String, i64)> {
+    let mut last = std::collections::BTreeMap::new();
+    while let Ok(anchor) = anchors.try_recv() {
+        last.insert(anchor.symbol, anchor.funding_start_interval);
+    }
+    last.into_iter().collect()
+}
+
+/// An hour's boundary makes every market due at once; the requests still
+/// go out `request_gap` apart, the first at the boundary offset and none
+/// before, each market once. REST here moves 300 ms after the boundary,
+/// part way through the round: the markets fetched before then are chased,
+/// and their chases wait behind the first fetches of the rest.
+#[tokio::test(start_paused = true)]
+async fn boundary_fetches_of_many_markets_go_out_a_gap_apart() {
+    let boundary = NINE * NS;
+    let markets = many_markets(30);
+    let symbols: Vec<&str> = markets.iter().map(String::as_str).collect();
+    // The start-up round (30 requests, 20 ms apart) ends 420 ms before the
+    // boundary.
+    let (mut poller, fetches) = paused_poller(
+        &symbols,
+        paced_policy(),
+        boundary - 1_000_000_000,
+        move |symbol, now| {
+            let start = if now < boundary + 300_000_000 {
+                EIGHT
+            } else {
+                NINE
+            };
+            (200, named_view(symbol, start, 54_014))
+        },
+    );
+    run_for(3_000).await;
+    assert_spaced(&fetches, 20);
+    let after: Vec<(String, i64)> = fetches
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, at)| *at >= boundary)
+        .map(|(symbol, at)| (symbol.clone(), (at - boundary) / 1_000_000))
+        .collect();
+    let first: Vec<i64> = after.iter().take(30).map(|(_, at)| *at).collect();
+    assert_eq!(
+        first,
+        (0..30).map(|place| 100 + 20 * place).collect::<Vec<_>>(),
+        "from the boundary offset, 20 ms apart"
+    );
+    let mut first_symbols: Vec<&str> = after.iter().take(30).map(|(s, _)| s.as_str()).collect();
+    first_symbols.sort_unstable();
+    assert_eq!(first_symbols, symbols, "every market once before any chase");
+    // Fetched at 100-280 ms, ten markets saw 08:00 and were chased once.
+    assert_eq!(after.len(), 40, "{after:?}");
+    let chased: Vec<&str> = after[30..].iter().map(|(s, _)| s.as_str()).collect();
+    assert_eq!(chased, symbols[..10]);
+    let last = last_starts(&mut poller.anchors);
+    assert_eq!(last.len(), 30);
+    assert!(last.iter().all(|(_, start)| *start == NINE), "{last:?}");
+    assert_eq!(load(&poller.counters.failures), 0);
+    assert_eq!(load(&poller.counters.gave_up), 0);
+}
+
+/// Steps seen on every market in the same second make every chase due at
+/// once; the chase fetches go out `request_gap` apart, none before
+/// `chase_every` after the steps.
+#[tokio::test(start_paused = true)]
+async fn chases_of_steps_seen_at_once_go_out_a_gap_apart() {
+    let markets = many_markets(30);
+    let symbols: Vec<&str> = markets.iter().map(String::as_str).collect();
+    let stepped = MID_EIGHT + 1_000_000_000;
+    let (mut poller, fetches) =
+        paused_poller(&symbols, paced_policy(), MID_EIGHT, move |symbol, now| {
+            let view = if now < stepped {
+                named_view(symbol, EIGHT, 54_014)
+            } else {
+                named_view(symbol, NINE, 54_021)
+            };
+            (200, view)
+        });
+    run_for(1_000).await;
+    assert_eq!(count(&fetches), 30, "the start-up round");
+    for symbol in &markets {
+        poller
+            .steps
+            .send(StepSeen {
+                symbol: symbol.clone(),
+                counter: 54_021,
+            })
+            .unwrap();
+    }
+    run_for(2_000).await;
+    assert_spaced(&fetches, 20);
+    let chases: Vec<i64> = offsets_ms(&fetches, stepped)[30..].to_vec();
+    assert_eq!(
+        chases,
+        (0..30).map(|place| 50 + 20 * place).collect::<Vec<_>>(),
+        "from chase_every after the steps, 20 ms apart"
+    );
+    let last = last_starts(&mut poller.anchors);
+    assert_eq!(last.len(), 30);
+    assert!(last.iter().all(|(_, start)| *start == NINE), "{last:?}");
+    assert_eq!(load(&poller.counters.gave_up), 0);
+}
+
+/// A 429 at the boundary holds every request; when the hold ends, the
+/// markets left waiting go out `request_gap` apart, not all at once.
+#[tokio::test(start_paused = true)]
+async fn the_backlog_a_hold_leaves_goes_out_a_gap_apart() {
+    let boundary = NINE * NS;
+    let markets = many_markets(30);
+    let symbols: Vec<&str> = markets.iter().map(String::as_str).collect();
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    // The first boundary request (the 31st) is refused, with no
+    // `Retry-After`: the 300 ms back-off.
+    let (mut poller, fetches) = paused_poller(
+        &symbols,
+        paced_policy(),
+        boundary - 1_000_000_000,
+        move |symbol, now| {
+            if asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 30 {
+                return (429, json!({"error": "slow down"}));
+            }
+            let start = if now < boundary { EIGHT } else { NINE };
+            (200, named_view(symbol, start, 54_014))
+        },
+    );
+    run_for(3_000).await;
+    assert_spaced(&fetches, 20);
+    let after: Vec<i64> = offsets_ms(&fetches, boundary)[30..].to_vec();
+    let mut expected = vec![100];
+    expected.extend((0..30).map(|place| 400 + 20 * place));
+    assert_eq!(after, expected, "the 429, its hold, then 20 ms apart");
+    assert_eq!(load(&poller.counters.rate_limited), 1);
+    let last = last_starts(&mut poller.anchors);
+    assert_eq!(last.len(), 30);
+    assert!(last.iter().all(|(_, start)| *start == NINE), "{last:?}");
+    assert_eq!(load(&poller.counters.gave_up), 0);
+}
+
+/// `PHOENIX_ANCHOR_REQUEST_GAP_MS`: the poller's default when unset (500 ms,
+/// 5 ms in test builds), whole milliseconds up to 10,000, `0` for no gap,
+/// and anything else refused at startup.
+#[test]
+fn the_anchor_request_gap_is_read_from_the_environment() {
+    let read = |value: Option<&str>| {
+        let mut read = None;
+        crate::test_env::with_env(&[("PHOENIX_ANCHOR_REQUEST_GAP_MS", value)], || {
+            read = Some(super::config::anchor_request_gap_env());
+        });
+        read.unwrap()
+    };
+    assert_eq!(read(None).unwrap(), None);
+    assert_eq!(
+        AnchorPolicy::default().request_gap,
+        Duration::from_millis(5)
+    );
+    assert_eq!(read(Some("250")).unwrap(), Some(Duration::from_millis(250)));
+    assert_eq!(read(Some("0")).unwrap(), Some(Duration::ZERO));
+    assert_eq!(
+        read(Some("10000")).unwrap(),
+        Some(Duration::from_millis(10_000))
+    );
+    for bad in ["10001", "-1", "0.5", "half"] {
+        assert!(read(Some(bad)).is_err(), "{bad}");
+    }
+}
+
 /// The anchor task starts once the subscriptions are acked, not when the
 /// recorder starts: with the acks 500 ms late, the anchor row follows them.
 #[test]
@@ -2944,6 +3380,59 @@ fn anchors_are_fetched_after_the_acks() {
                 received(anchor) >= received(&books[0]) + 400_000_000,
                 "the anchor came {} ms after the first image",
                 (received(anchor) - received(&books[0])) / 1_000_000
+            );
+        },
+    );
+}
+
+/// `PHOENIX_ANCHOR_REQUEST_GAP_MS` reaches the recorder's poller: with a
+/// 400 ms gap, BTC's start-up anchor comes at least 400 ms after SOL's,
+/// not the 10 ms start-up spacing of a test build.
+#[test]
+fn the_anchor_request_gap_setting_spaces_the_recorders_requests() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut steps = sends(acks(&["SOL", "BTC"]));
+    steps.push(Step::Send(book_frame("SOL", 1, 0, "[[55.71,1.0]]", "[]")));
+    steps.push(Step::Wait(Duration::from_millis(900)));
+    let ws_url = runtime.block_on(phoenix_socket(&["SOL", "BTC"], steps, true));
+    let views = vec![
+        (
+            "/v1/view/exchange/market/SOL".to_owned(),
+            serde_json::from_str::<JsonValue>(SOL_VIEW_AFTER).unwrap(),
+        ),
+        (
+            "/v1/view/exchange/market/BTC".to_owned(),
+            serde_json::from_str::<JsonValue>(BTC_VIEW_AFTER).unwrap(),
+        ),
+    ];
+    run_phoenix_with_views(
+        &runtime,
+        "phoenix_anchor_request_gap",
+        &["SOL", "BTC"],
+        &ws_url,
+        &[("PHOENIX_ANCHOR_REQUEST_GAP_MS", Some("400"))],
+        views,
+        |root, error| {
+            assert!(
+                error.to_string().contains("closed by the venue"),
+                "{error:#}"
+            );
+            let anchor_at = |market: &str| {
+                let funding = rows(&funding_segments(root, market)[0]);
+                let anchor = funding
+                    .iter()
+                    .find(|row| matches!(record_field(row, "rowKind"), Value::Enum(3, _)))
+                    .unwrap_or_else(|| panic!("an anchor row for {market}"));
+                match record_field(anchor, "receivedTimestampNs") {
+                    Value::Long(ns) => *ns,
+                    other => panic!("{other:?}"),
+                }
+            };
+            let (sol, btc) = (anchor_at("SOLUSDCP"), anchor_at("BTCUSDCP"));
+            assert!(
+                btc >= sol + 400_000_000,
+                "BTC's anchor came {} ms after SOL's",
+                (btc - sol) / 1_000_000
             );
         },
     );

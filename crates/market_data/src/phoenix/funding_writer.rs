@@ -17,6 +17,7 @@
 use super::funding::FundingRow;
 use super::stream_writer::{Flush, StreamRow, StreamWriter};
 use apache_avro::types::Value;
+use std::time::Duration;
 
 pub(super) use super::stream_writer::StreamSpec as FundingSpec;
 #[cfg(test)]
@@ -25,14 +26,18 @@ pub(super) use super::stream_writer::{Checked, FAILING};
 /// One market's funding writer, and whether it is degraded.
 pub(super) type FundingWriter = StreamWriter<FundingRow>;
 
-/// The writer thread flushes each funding row to its file as it appends
-/// it. The stream gets a few rows an hour, and a killed process would
-/// otherwise lose every row since its segment opened; now it loses at most
-/// the rows still queued for that thread.
 impl StreamRow for FundingRow {
     const STREAM: &'static str = "funding";
     const LABEL: &'static str = "PHOENIX funding";
-    const FLUSH: Flush = Flush::EveryRow;
+
+    /// The writer thread flushes each funding row to its file as it
+    /// appends it, whatever the timed flush. The stream gets a few rows an
+    /// hour, and a killed process would otherwise lose every row since its
+    /// segment opened; now it loses at most the rows still queued for that
+    /// thread.
+    fn flush(_timed: Option<Duration>) -> Flush {
+        Flush::EveryRow
+    }
 
     fn received_ns(&self) -> i64 {
         self.received_ns

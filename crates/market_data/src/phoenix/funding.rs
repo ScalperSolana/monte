@@ -70,6 +70,12 @@ pub(super) struct WireStats<'a> {
     pub(super) slot: Option<WireU64>,
     #[serde(default)]
     pub(super) slot_index: Option<WireU64>,
+    /// The markets of the subscription the frame belongs to, in Phoenix's
+    /// order: each subscribe is its own stream (see [`super::stats_coverage`]).
+    /// Kept raw, so that a tag of another shape never makes the frame
+    /// unreadable.
+    #[serde(default, borrow)]
+    pub(super) symbols: Option<&'a RawValue>,
     #[serde(borrow)]
     pub(super) stats: Vec<WireMarketStats<'a>>,
 }
@@ -557,6 +563,11 @@ pub(super) struct AnchorPolicy {
     /// Between the markets' start-up fetches, so a restart does not send
     /// every request at once.
     pub(super) startup_spacing: Duration,
+    /// From the start of one request to the next, across every market, so
+    /// a burst of fetches due at once (an hour's boundary, the chases of
+    /// steps seen in the same second, the backlog a 429's hold leaves) goes
+    /// out spaced. Zero sends each as soon as the one before returns.
+    pub(super) request_gap: Duration,
     /// Per request.
     pub(super) request_timeout: Duration,
     /// The funding hour: boundaries fall on its multiples of Unix time.
@@ -570,7 +581,9 @@ pub(super) struct AnchorPolicy {
 impl Default for AnchorPolicy {
     /// About 4 requests an hour per market: one just after the hour (or the
     /// chase of its step), then the heartbeat at about 15, 30 and 45 minutes
-    /// past. Tests run the same schedule a hundred times faster.
+    /// past, every request at least 0.5 s after the last of any market, so
+    /// 30 markets' boundary fetches take about 15 s. Tests run the same
+    /// schedule a hundred times faster.
     fn default() -> Self {
         let scale =
             |millis: u64| Duration::from_millis(if cfg!(test) { millis / 100 } else { millis });
@@ -581,6 +594,7 @@ impl Default for AnchorPolicy {
             retry_after_failure: scale(60_000),
             default_backoff: scale(30_000),
             startup_spacing: scale(1_000),
+            request_gap: scale(500),
             request_timeout: Duration::from_secs(10),
             hour: scale(3_600_000),
             boundary_offset: scale(5_000),
@@ -775,7 +789,8 @@ impl<C: Fn() -> i64> Boundaries<C> {
 ///   zero-funding hour, which steps no counter.
 ///
 /// `fetch` requests one market's view. Each anchor read goes to `anchors`.
-/// Requests go one at a time; a 429 holds every request for its
+/// Requests go one at a time, each at least `request_gap` after the last
+/// began, the market due longest first; a 429 holds every request for its
 /// `Retry-After` as [`rest_hold`] reads it (`default_backoff` when it has
 /// none it can use, at most 15 minutes, logged when capped), saved to
 /// `saved` for a restart, and the hold does not count toward any chase's
@@ -812,6 +827,8 @@ pub(super) async fn poll_anchors(
         })
         .collect();
     let mut not_before = now + saved.remaining(wall_ns());
+    // When the next request may start: `request_gap` after the last began.
+    let mut next_request = now;
     let mut boundaries = Boundaries::new(wall_ns, &policy);
     loop {
         // Checked on every turn: a boundary can pass during a fetch.
@@ -831,7 +848,7 @@ pub(super) async fn poll_anchors(
         let Some(next) = states.iter().map(|state| state.due).min() else {
             return;
         };
-        let wake = next.max(not_before);
+        let wake = next.max(not_before).max(next_request);
         tokio::select! {
             step = steps.recv() => {
                 let Some(step) = step else { return };
@@ -858,6 +875,7 @@ pub(super) async fn poll_anchors(
         else {
             continue;
         };
+        next_request = now + policy.request_gap;
         let fetched = fetch(states[index].symbol.clone()).await;
         let mut hold = None;
         if let Fetched::RateLimited(raw) = &fetched {

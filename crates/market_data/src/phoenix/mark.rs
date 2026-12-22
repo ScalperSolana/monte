@@ -49,16 +49,26 @@ pub(super) struct MarkRow {
     pub(super) open_interest: Option<String>,
 }
 
-/// The stream gets about a row a second per market (`markPriceSlot` moves
-/// in most frames), so the writer thread writes rows through once a minute,
-/// in one Avro block: a row per block would make the stream several times
-/// larger (estimated: about 110 bytes a row, against the 24 to 29 measured
-/// under zstandard). A killed process loses at most the last minute of
-/// marks.
+/// How often mark rows are written through while the timed flush is off.
+/// The write-through still has to come: it is what shows a reopened writer
+/// works.
+pub(super) const UNTIMED_FLUSH: Duration = Duration::from_secs(60);
+
 impl StreamRow for MarkRow {
     const STREAM: &'static str = "mark";
     const LABEL: &'static str = "PHOENIX mark";
-    const FLUSH: Flush = Flush::After(Duration::from_secs(60));
+
+    /// The stream gets about a row a second per market (`markPriceSlot`
+    /// moves in most frames), so the writer thread writes rows through on
+    /// the book's timed flush interval, in one Avro block each, not row by
+    /// row: a row per block would make the stream several times larger
+    /// (estimated: about 110 bytes a row, against the 24 to 29 measured
+    /// under zstandard with a block a minute). A killed process loses about
+    /// that interval of marks; with the timed flush off, about the last
+    /// minute ([`UNTIMED_FLUSH`]).
+    fn flush(timed: Option<Duration>) -> Flush {
+        Flush::After(timed.unwrap_or(UNTIMED_FLUSH))
+    }
 
     fn received_ns(&self) -> i64 {
         self.received_ns

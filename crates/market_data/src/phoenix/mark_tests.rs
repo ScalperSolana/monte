@@ -175,11 +175,11 @@ fn mark_from_avro(value: &Value) -> MarkRow {
     }
 }
 
-fn mark_segments(root: &Path, market_dir: &str) -> Vec<PathBuf> {
+pub(super) fn mark_segments(root: &Path, market_dir: &str) -> Vec<PathBuf> {
     segment_files(&root.join("market_data/phoenix/mark").join(market_dir))
 }
 
-fn mark_rows(root: &Path, market_dir: &str) -> Vec<MarkRow> {
+pub(super) fn mark_rows(root: &Path, market_dir: &str) -> Vec<MarkRow> {
     mark_segments(root, market_dir)
         .iter()
         .flat_map(|path| rows(path))
@@ -221,14 +221,16 @@ fn sol_spec(root: &Path) -> (StreamSpec, PathBuf) {
         data_dir: root.to_path_buf(),
         market,
         segment_duration: Some(Duration::from_secs(900)),
+        stop: Default::default(),
+        timed_flush: None,
     };
     (spec, dir)
 }
 
 /// Mark rows go through the real writer to `phoenix/mark/SOLUSDCP/` and
-/// read back as the same rows. The writer thread writes them through at
-/// its first rotation check, then not again until a minute has passed, and
-/// closing writes the rest.
+/// read back as the same rows. With the timed flush off, the writer thread
+/// writes them through at its first rotation check, then not again until a
+/// minute has passed, and closing writes the rest.
 #[test]
 fn mark_rows_round_trip_through_the_writer_and_are_written_through_each_minute() {
     let root = std::env::temp_dir().join(format!("phoenix_mark_writer_{}", std::process::id()));
@@ -274,6 +276,106 @@ fn mark_rows_round_trip_through_the_writer_and_are_written_through_each_minute()
         .clone();
     assert_eq!(header["stream"], b"mark");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// With a timed flush, the writer thread writes mark rows through at its
+/// first rotation check, then again once the interval has passed since,
+/// as the book's rows are: a killed recorder loses about that long of
+/// marks, not a minute.
+#[test]
+fn mark_rows_are_written_through_on_the_timed_flush_interval() {
+    let root = std::env::temp_dir().join(format!("phoenix_mark_timed_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (mut spec, dir) = sol_spec(&root);
+    spec.timed_flush = Some(Duration::from_secs(15));
+    let sol = play(&capture_0958()).remove("SOL").unwrap();
+    let start_ns = 1_797_847_000_000_000_000;
+    let at = |seconds: i64| sol[0].received_ns + seconds * 1_000_000_000;
+    let mut writer = MarkWriter::open(spec, start_ns).unwrap();
+    writer.hold(sol[..2].to_vec());
+    writer.release();
+    writer.close_expired(at(30));
+    settle();
+    assert_eq!(readable(&dir), 2, "the first check writes the rows through");
+    writer.hold(sol[2..].to_vec());
+    writer.release();
+    writer.close_expired(at(44));
+    settle();
+    assert_eq!(readable(&dir), 2, "14 s later, not yet");
+    writer.close_expired(at(45));
+    settle();
+    assert_eq!(readable(&dir), sol.len(), "15 s after the last");
+    assert_eq!(writer.close(), None);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The recorder writes a market's mark rows through on
+/// `PHOENIX_EVENTS_FLUSH_SECONDS`, as its book rows: rows a second old are
+/// in the open file under a 1 s interval, long before a minute.
+#[test]
+fn the_recorder_writes_mark_rows_through_on_the_flush_interval() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let name = "phoenix_mark_flush_interval";
+    let dir = std::env::temp_dir()
+        .join(format!("{name}_{}", std::process::id()))
+        .join("market_data/phoenix/mark/SOLUSDCP");
+    let frames: Vec<String> = stats_frames().into_iter().map(|(_, text)| text).collect();
+    let (first, later) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    // Books every half second keep the socket's data alive while it waits.
+    let mut slot = 1;
+    let mut wait = |steps: &mut Vec<Step>, halves: u32| {
+        for _ in 0..halves {
+            slot += 1;
+            steps.push(Step::Send(book_frame(
+                "SOL",
+                slot,
+                0,
+                "[[55.71,1.0]]",
+                "[]",
+            )));
+            steps.push(Step::Wait(Duration::from_millis(500)));
+        }
+    };
+    let mut steps = sends(acks(&["SOL"]));
+    steps.push(Step::Send(book_frame("SOL", 1, 0, "[[55.71,1.0]]", "[]")));
+    steps.push(Step::Send(frames[0].clone()));
+    wait(&mut steps, 3);
+    let (seen, at) = (Arc::clone(&first), dir.clone());
+    steps.push(Step::Do(Box::new(move || {
+        seen.store(readable(&at), Ordering::Release)
+    })));
+    steps.extend(frames[1..].iter().cloned().map(Step::Send));
+    wait(&mut steps, 5);
+    let (seen, at) = (Arc::clone(&later), dir.clone());
+    steps.push(Step::Do(Box::new(move || {
+        seen.store(readable(&at), Ordering::Release)
+    })));
+    let ws_url = runtime.block_on(phoenix_socket(&["SOL"], steps, true));
+    run_phoenix(
+        &runtime,
+        name,
+        &["SOL"],
+        &ws_url,
+        &[("PHOENIX_EVENTS_FLUSH_SECONDS", Some("1"))],
+        |root, error| {
+            assert!(
+                error.to_string().contains("closed by the venue"),
+                "{error:#}"
+            );
+            let all = mark_rows(root, "SOLUSDCP").len();
+            let (first, later) = (first.load(Ordering::Acquire), later.load(Ordering::Acquire));
+            assert!(
+                first >= 1 && first < all,
+                "the first frame's row is written through at the first check: {first} of {all}"
+            );
+            assert_eq!(
+                later, all,
+                "the later rows a second after their flush was due"
+            );
+        },
+    );
 }
 
 /// A mark writer that fails degrades the market's mark alone, as a funding
