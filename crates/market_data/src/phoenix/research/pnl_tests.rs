@@ -3,7 +3,7 @@
 //! is unknown listed as incomplete, never counted as a zero.
 
 use super::funding::{
-    FundingHour, FundingReader, Knowledge, SettlementMark, Status, StepRef, UnknownReason,
+    FundingHour, FundingReader, Knowledge, SettlementMark, Status, StepRef, UnknownReason, Window,
 };
 use super::funding_tests::reader;
 use super::lookahead_tests::hour_rows;
@@ -14,8 +14,8 @@ use super::pnl::{
 use super::source::Source;
 use crate::phoenix::funding::FundingRow;
 use crate::phoenix::funding_test_support::{
-    EIGHT, NINE, NS, Seen, every_second, non_hourly_nine, record_market, record_scenario,
-    recorder_outage, rest_missed_hour, zero_hour,
+    EIGHT, NINE, NS, Seen, every_second, four_hours, non_hourly_nine, record_market,
+    record_scenario, recorder_outage, rest_missed_hour, zero_hour,
 };
 
 /// An observed hour starting at 09:00 with these steps, each received at
@@ -606,4 +606,54 @@ fn a_straddling_hour_is_judged_on_the_rows_known_then() {
     assert_eq!(nine[0].cash_quote_lots, None);
     assert!(early.incomplete_hours.contains(&NINE));
     assert!(!early.complete);
+}
+
+/// A report kept to a window holds only the payments of the hours the
+/// window lists (its start included, its end excluded), with its sum,
+/// completeness and incomplete hours from them alone; the long opened
+/// before the window is still the one charged inside it. A window with no
+/// hour keeps nothing and is complete at zero.
+#[test]
+fn a_report_kept_to_a_window_counts_only_its_hours() {
+    // +7 at 09:00, +4 at 10:00, a zero at 11:00, 12:00 inside a restart.
+    let rows = reader(&four_hours());
+    let positions = PositionTimeline {
+        changes: vec![(EIGHT * NS, 10)],
+        known_from_ns: EIGHT * NS,
+        known_to_ns: (EIGHT + 5 * 3_600) * NS - 1,
+    };
+    let whole = funding_pnl(&rows, Knowledge::Final, &positions, RULE);
+    assert_eq!(whole.known_quote_lots, -110);
+    let ten = NINE + 3_600;
+    let kept = whole.clone().within(Window {
+        from_s: Some(ten),
+        to_s: Some(ten + 3_600),
+    });
+    assert_eq!(
+        kept.payments
+            .iter()
+            .map(|payment| (
+                payment.hour_s,
+                payment.eligible_base_lots,
+                payment.cash_quote_lots
+            ))
+            .collect::<Vec<_>>(),
+        [(ten, Some(10), Some(-40))]
+    );
+    assert_eq!((kept.known_quote_lots, kept.complete), (-40, true));
+
+    let late = whole.clone().within(Window {
+        from_s: Some(ten + 3_600),
+        to_s: Some(ten + 10_800),
+    });
+    assert_eq!(late.known_quote_lots, 0);
+    assert!(!late.complete);
+    assert_eq!(late.incomplete_hours, [ten + 7_200]);
+
+    let none = whole.within(Window {
+        from_s: Some(NINE + 600),
+        to_s: Some(NINE + 1_200),
+    });
+    assert!(none.payments.is_empty());
+    assert_eq!((none.known_quote_lots, none.complete), (0, true));
 }

@@ -24,9 +24,17 @@
 //! interval_start_utc, interval_seconds, status, reason,
 //! step_qlots_per_blot, steps, settlement_mark, rate_num, rate_den,
 //! observed_utc, knowable_utc, knowable_lag_s, revision, source, label,
-//! knowledge`. With `--positions`, `pnl.csv` has one row per payment, each
-//! read with the same knowledge as its hour in `funding.csv` (with
-//! `--as-of-each-hour`, the hour as known that long after it):
+//! knowledge`. With `--positions`, `pnl.csv` has one row per payment
+//! charged to the span the positions file vouches for (the hours starting
+//! inside it, and the hours at its edges whose steps may be received
+//! inside it), kept to the hours `funding.csv` lists (`--from` to `--to`,
+//! `--to` excluded). An hour of the window outside the vouched span has no
+//! row and does not make the P&L incomplete. Each row is read with the
+//! same knowledge as its hour in `funding.csv` (with `--as-of-each-hour`,
+//! the hour as known that long after it), and the P&L printed for each
+//! market is the sum of exactly those rows that are complete; `complete`
+//! there means every listed row is. Positions before `--from` still give
+//! the position held then:
 //! `instrument, hour_utc, interval_start_utc, step_index,
 //! eligible_base_lots, step, cash_quote_lots, cash_usdc, complete,
 //! incomplete_reason, at_observation, knowledge`. `positions.csv` holds a line
@@ -422,6 +430,66 @@ fn summary(
     })
 }
 
+/// One market's `pnl.csv` lines and the P&L line printed for it, from
+/// the payments of `positions` as the run's knowledge reads them, of the
+/// hours in `window` only (those `funding.csv` lists); an hour outside the
+/// span `positions` vouches for has no payment. The positions before the
+/// window still give the position held at its start.
+fn pnl_export(
+    reader: &FundingReader,
+    when: When,
+    positions: &PositionTimeline,
+    rule: EligibleRule,
+    window: Window,
+) -> (Vec<String>, String) {
+    let report = match when {
+        When::Final => funding_pnl(reader, Knowledge::Final, positions, rule),
+        When::AsOf(t) => funding_pnl(reader, Knowledge::AsOf(t), positions, rule),
+        When::EachHour(lag) => funding_pnl_each_hour(reader, lag, positions, rule),
+    }
+    .within(window);
+    let mut lines = Vec::with_capacity(report.payments.len());
+    for payment in &report.payments {
+        let knowledge = match when {
+            When::Final => Knowledge::Final,
+            When::AsOf(t) => Knowledge::AsOf(t),
+            When::EachHour(lag) => Knowledge::AsOf(payment.hour_s * NS + lag),
+        };
+        let opt = |value: Option<String>| value.unwrap_or_default();
+        let line = [
+            payment.instrument.clone(),
+            show_s(payment.hour_s),
+            show_s(payment.interval_start_s),
+            payment.step_index.to_string(),
+            opt(payment.eligible_base_lots.map(|lots| lots.to_string())),
+            opt(payment.step.map(|step| step.to_string())),
+            opt(payment.cash_quote_lots.map(|cash| cash.to_string())),
+            opt(payment.cash_usdc.clone()),
+            (payment.incomplete.is_none() && payment.cash_quote_lots.is_some()).to_string(),
+            opt(payment.incomplete.as_ref().map(|why| why.name())),
+            payment.at_observation.to_string(),
+            knowledge_text(knowledge),
+        ];
+        lines.push(
+            line.iter()
+                .map(|text| field(text))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+    }
+    let total = format!(
+        "{}: P&L {} USDC from known payments, {}",
+        reader.instrument(),
+        usdc_text(report.known_quote_lots),
+        if report.complete {
+            "complete".to_owned()
+        } else {
+            format!("INCOMPLETE ({} hours)", report.incomplete_hours.len())
+        }
+    );
+    (lines, total)
+}
+
 fn run() -> Result<()> {
     let args = parse_args()?;
     if let Some(label) = &args.label {
@@ -501,51 +569,11 @@ fn run() -> Result<()> {
             .as_ref()
             .and_then(|all| all.get(reader.instrument()))
         {
-            let report = match args.when {
-                When::Final => funding_pnl(&reader, Knowledge::Final, positions, args.rule),
-                When::AsOf(t) => funding_pnl(&reader, Knowledge::AsOf(t), positions, args.rule),
-                When::EachHour(lag) => funding_pnl_each_hour(&reader, lag, positions, args.rule),
-            };
-            for payment in &report.payments {
-                let knowledge = match args.when {
-                    When::Final => Knowledge::Final,
-                    When::AsOf(t) => Knowledge::AsOf(t),
-                    When::EachHour(lag) => Knowledge::AsOf(payment.hour_s * NS + lag),
-                };
-                let opt = |value: Option<String>| value.unwrap_or_default();
-                let line = [
-                    payment.instrument.clone(),
-                    show_s(payment.hour_s),
-                    show_s(payment.interval_start_s),
-                    payment.step_index.to_string(),
-                    opt(payment.eligible_base_lots.map(|lots| lots.to_string())),
-                    opt(payment.step.map(|step| step.to_string())),
-                    opt(payment.cash_quote_lots.map(|cash| cash.to_string())),
-                    opt(payment.cash_usdc.clone()),
-                    (payment.incomplete.is_none() && payment.cash_quote_lots.is_some()).to_string(),
-                    opt(payment.incomplete.as_ref().map(|why| why.name())),
-                    payment.at_observation.to_string(),
-                    knowledge_text(knowledge),
-                ];
-                writeln!(
-                    pnl_csv,
-                    "{}",
-                    line.iter()
-                        .map(|text| field(text))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                )?;
+            let (lines, total) = pnl_export(&reader, args.when, positions, args.rule, window);
+            for line in lines {
+                writeln!(pnl_csv, "{line}")?;
             }
-            eprintln!(
-                "{}: P&L {} USDC from known payments, {}",
-                reader.instrument(),
-                usdc_text(report.known_quote_lots),
-                if report.complete {
-                    "complete".to_owned()
-                } else {
-                    format!("INCOMPLETE ({} hours)", report.incomplete_hours.len())
-                }
-            );
+            eprintln!("{total}");
         }
         // What the summary counts from: the run's knowledge, or with one
         // per hour the last hour's.
@@ -604,5 +632,195 @@ fn main() -> ExitCode {
             eprintln!("error: {error:#}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use monte_market_data::phoenix::check::{HourRow, RowKind};
+    use monte_market_data::phoenix::research::source::Source;
+
+    /// 17 December 2026 00:00 UTC.
+    const START: i64 = 1_797_465_600;
+    const DAY: i64 = 86_400;
+    /// The hour, counted from `START`, whose payment a restart hid.
+    const HIDDEN: i64 = 30;
+
+    fn row(kind: RowKind, received_ns: i64, counter: i64) -> HourRow {
+        HourRow {
+            kind,
+            received_ns,
+            slot: Some(400_000_000 + received_ns / NS),
+            symbol: "SOL".to_owned(),
+            counter,
+            previous: None,
+            step: None,
+            funding_start_interval: None,
+            chain_continues: None,
+            funding_interval_seconds: None,
+            settlement_mark_price: None,
+            settlement_mark_price_ticks: None,
+            tick_size: 1,
+            base_lots_decimals: 2,
+        }
+    }
+
+    /// Three days of SOL funding from `START`: a step 2 s after every hour
+    /// (+7 on even hours, -3 on odd ones) named by an anchor 5 s after it,
+    /// except hour [`HIDDEN`], whose payment came while the recorder
+    /// restarted (its first frame after is a seed at a new counter).
+    fn three_days() -> FundingReader {
+        let mut seed = row(RowKind::SegmentSeed, START * NS + NS / 2, 1_000);
+        seed.chain_continues = Some(false);
+        let mut rows = vec![seed];
+        let mut counter = 1_000;
+        for hour in 0..72 {
+            let at = (START + hour * HOUR) * NS;
+            let step = if hour % 2 == 0 { 7 } else { -3 };
+            if hour == HIDDEN {
+                let mut seed = row(RowKind::SegmentSeed, at + NS, counter + step);
+                seed.chain_continues = Some(false);
+                rows.push(seed);
+            } else {
+                let mut row = row(RowKind::CumulativeStep, at + 2 * NS, counter + step);
+                row.previous = Some(counter);
+                row.step = Some(step);
+                row.chain_continues = Some(true);
+                rows.push(row);
+            }
+            counter += step;
+            let mut anchor = row(RowKind::IntervalAnchor, at + 5 * NS, counter);
+            anchor.funding_start_interval = Some(START + hour * HOUR);
+            anchor.funding_interval_seconds = Some(3_600);
+            rows.push(anchor);
+        }
+        FundingReader::from_rows("SOL", rows, Source::Synthetic).unwrap()
+    }
+
+    /// A long of 10 lots opened five days before `START`, in a positions
+    /// file vouching for a month.
+    fn month_long() -> PositionTimeline {
+        PositionTimeline {
+            changes: vec![((START - 5 * DAY) * NS, 10)],
+            known_from_ns: (START - 10 * DAY) * NS,
+            known_to_ns: (START + 20 * DAY) * NS,
+        }
+    }
+
+    fn columns(line: &str) -> Vec<&str> {
+        line.split(',').collect()
+    }
+
+    /// A one-day export from a month of positions: `pnl.csv` holds the
+    /// payments of exactly the hours `funding.csv` lists (`--from` included,
+    /// `--to` excluded), each charged to the long opened before the window,
+    /// the hidden hour flagged incomplete, and the printed total is the sum
+    /// of the complete rows.
+    #[test]
+    fn the_pnl_export_keeps_to_the_requested_hours() {
+        let reader = three_days();
+        let (from_s, to_s) = (START + DAY, START + 2 * DAY);
+        let window = Window {
+            from_s: Some(from_s),
+            to_s: Some(to_s),
+        };
+        for when in [When::Final, When::EachHour(90 * NS)] {
+            let (lines, total) = pnl_export(
+                &reader,
+                when,
+                &month_long(),
+                EligibleRule::default(),
+                window,
+            );
+            let listed: Vec<String> = reader
+                .view(Knowledge::Final, window)
+                .hours
+                .iter()
+                .map(|hour| show_s(hour.hour_s))
+                .collect();
+            assert_eq!(listed.len(), 24);
+            let hours: Vec<String> = lines
+                .iter()
+                .map(|line| columns(line)[1].to_owned())
+                .collect();
+            assert_eq!(hours, listed, "{when:?}");
+            assert_eq!(hours[0], show_s(from_s));
+            assert!(!hours.contains(&show_s(to_s)));
+            let mut sum = 0_i128;
+            for line in &lines {
+                let fields = columns(line);
+                if fields[1] == show_s(START + HIDDEN * HOUR) {
+                    assert_eq!((fields[8], fields[9]), ("false", "settlement:inside_gap"));
+                    continue;
+                }
+                assert_eq!((fields[4], fields[8]), ("10", "true"), "{line}");
+                sum += fields[6].parse::<i128>().unwrap();
+            }
+            // 12 hours of +7 (one of them hidden) and 12 of -3, paid by a
+            // long of 10.
+            assert_eq!(sum, -10 * (11 * 7 - 12 * 3));
+            assert_eq!(
+                total,
+                format!(
+                    "PHOENIX.SOLUSDCP: P&L {} USDC from known payments, INCOMPLETE (1 hours)",
+                    usdc_text(sum)
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_as_of_excludes_later_payments_from_rows_and_total() {
+        let start = START + DAY;
+        // Just before the second payment. The position predates both hours.
+        let cutoff = (start + HOUR + 1) * NS;
+        let (lines, total) = pnl_export(
+            &three_days(),
+            When::AsOf(cutoff),
+            &month_long(),
+            EligibleRule::default(),
+            Window {
+                from_s: Some(start),
+                to_s: Some(start + 2 * HOUR),
+            },
+        );
+        assert_eq!(lines.len(), 2);
+        let first = columns(&lines[0]);
+        let second = columns(&lines[1]);
+        assert_eq!(first[1], show_s(start));
+        assert_eq!((first[4], first[6], first[8]), ("10", "-70", "true"));
+        assert_eq!(second[1], show_s(start + HOUR));
+        assert_eq!((second[6], second[8]), ("", "false"));
+        for row in [first, second] {
+            assert_eq!(row[11], knowledge_text(Knowledge::AsOf(cutoff)));
+        }
+        assert_eq!(
+            total,
+            "PHOENIX.SOLUSDCP: P&L -0.000070 USDC from known payments, INCOMPLETE (1 hours)"
+        );
+    }
+
+    /// A window with no hour in it exports no payment and prints a zero.
+    #[test]
+    fn an_empty_window_exports_nothing() {
+        let reader = three_days();
+        let window = Window {
+            from_s: Some(START + DAY + 1_800),
+            to_s: Some(START + DAY + 2_700),
+        };
+        assert!(reader.view(Knowledge::Final, window).hours.is_empty());
+        let (lines, total) = pnl_export(
+            &reader,
+            When::Final,
+            &month_long(),
+            EligibleRule::default(),
+            window,
+        );
+        assert!(lines.is_empty(), "{lines:?}");
+        assert_eq!(
+            total,
+            "PHOENIX.SOLUSDCP: P&L 0.000000 USDC from known payments, complete"
+        );
     }
 }

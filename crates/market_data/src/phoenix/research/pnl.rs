@@ -135,6 +135,22 @@ pub struct PnlReport {
     pub incomplete_hours: Vec<i64>,
 }
 
+impl PnlReport {
+    /// The payments of the hours `window` lists (by hour start: `from_s`
+    /// included, `to_s` excluded, as a view lists hours), with the sum,
+    /// completeness and incomplete hours taken from them alone. The
+    /// payments were computed from the whole position timeline, so a
+    /// position opened before the window is still eligible inside it.
+    pub fn within(self, window: Window) -> Self {
+        report(
+            self.payments
+                .into_iter()
+                .filter(|payment| window.contains(payment.hour_s))
+                .collect(),
+        )
+    }
+}
+
 /// Quote lots as exact USDC text: `-70` is `-0.000070`.
 pub fn usdc_text(quote_lots: i128) -> String {
     let places = i32::from(QUOTE_LOT_DECIMALS).unsigned_abs();
