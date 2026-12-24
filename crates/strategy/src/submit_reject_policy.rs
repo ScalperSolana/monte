@@ -148,6 +148,12 @@ impl SubmitRejectPolicy {
         self.side_blocked_until.values().copied().min()
     }
 
+    /// Only these two maps can block an intent. Skip fingerprinting the
+    /// batch when both are empty, even if reject counters remain.
+    pub fn has_blocks(&self) -> bool {
+        !self.same_intent_blocked_until.is_empty() || !self.side_blocked_until.is_empty()
+    }
+
     pub fn allows_intent(&mut self, intent: &OrderIntent, timestamp: Timestamp) -> bool {
         if let OrderIntent::ModifyLimit {
             actor_id,
@@ -328,6 +334,7 @@ impl SubmitRejectPolicy {
             )),
             OrderIntent::ModifyLimit { .. }
             | OrderIntent::Cancel { .. }
+            | OrderIntent::CancelAllForSide { .. }
             | OrderIntent::CancelOrder { .. }
             | OrderIntent::CancelAllForActor { .. } => None,
         }
@@ -492,6 +499,29 @@ mod tests {
     use monte_execution::{OrderEvent, OrderManager, RejectReason};
 
     #[test]
+    fn either_cooldown_keeps_intent_filtering_enabled() {
+        let mut policy = policy();
+        let order = live_order(Side::Buy, 100.0, 1.0);
+        assert!(!policy.has_blocks());
+
+        policy.record_rejected_order(&order, &venue_error(), 0);
+        assert!(policy.has_blocks());
+        assert!(!policy.allows_intent(&submit(Side::Buy, 100.0, 1.0), 1));
+
+        policy.record_rejected_order(&order, &venue_error(), 1);
+        policy.record_rejected_order(&order, &venue_error(), 2);
+        // Looking up the expired fingerprint removes it, leaving only the side block.
+        let now = 5 * NANOS_PER_SECOND + 2;
+        assert!(!policy.allows_intent(&submit(Side::Buy, 100.0, 1.0), now));
+        assert!(policy.same_intent_blocked_until.is_empty());
+        assert!(policy.has_blocks());
+        assert!(!policy.allows_intent(&submit(Side::Buy, 100.01, 1.0), now));
+
+        assert!(policy.release_side_blocks(30 * NANOS_PER_SECOND + 2));
+        assert!(!policy.has_blocks());
+    }
+
+    #[test]
     fn same_intent_reject_suppresses_matching_submit_only() {
         let mut policy = policy();
         let order = live_order(Side::Buy, 100.0, 1.0);
@@ -553,6 +583,20 @@ mod tests {
         }
 
         assert!(policy.allows_intent(&submit(Side::Buy, 100.03, 1.0), 12 * NANOS_PER_SECOND + 2));
+    }
+
+    #[test]
+    fn invalidated_batch_keeps_cooldowns_without_hitting_the_live_burst_limit() {
+        let mut policy = policy();
+        let reason = RejectReason::Reconnecting("recovery consumed the placement nonce".into());
+        let count = SubmitRejectPolicyConfig::minimal_live().actor_reject_threshold;
+        for level in 0..count {
+            let order = live_order(Side::Buy, 100.0 - level as f64, 1.0);
+            let action = policy.record_rejected_order(&order, &reason, 0);
+            assert!(action.stop_reason.is_none());
+        }
+        assert!(!policy.allows_intent(&submit(Side::Buy, 101.0, 1.0), 1));
+        assert!(policy.allows_intent(&submit(Side::Sell, 101.0, 1.0), 1));
     }
 
     #[test]

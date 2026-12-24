@@ -5,7 +5,7 @@ use super::signing::{InstructionKey, MAINNET_CHAIN_ID, nonce_millis};
 use super::tests::btc;
 use super::typed::handshake_digest;
 use super::units::tests::btc_units;
-use crate::worker::VenueEvent;
+use crate::worker::{VenueEvent, wait_for_events};
 use monte_core::{ActorId, InstrumentId, OrderType, Side, TimeInForce, Timestamp};
 use monte_execution::{
     CancelOrderRequest, ExecutionVenue, FillLiquidity, OrderEvent, RejectKind, RejectReason,
@@ -1165,22 +1165,6 @@ fn spawn(
     )
 }
 
-fn wait_for(
-    venue: &mut impl ExecutionVenue,
-    mut done: impl FnMut(&[OrderEvent]) -> bool,
-) -> Vec<OrderEvent> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut events = Vec::new();
-    while Instant::now() < deadline {
-        events.extend(venue.poll());
-        if done(&events) {
-            return events;
-        }
-        thread::sleep(Duration::from_millis(2));
-    }
-    panic!("timed out; events so far: {events:?}");
-}
-
 fn wait_unhealthy(venue: &mut impl ExecutionVenue) -> String {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -1273,7 +1257,7 @@ fn the_live_venue_starts_and_trades() {
         ack(&order.client_order_id, "0.5", "0.5", "0", 48213),
     );
     sockets.push_fill(fill("t1", &order.client_order_id, "buy", "0.5"));
-    let events = wait_for(&mut venue, |events| events.len() >= 2);
+    let events = wait_for_events(&mut venue, |events| events.len() >= 2);
     assert!(matches!(
         events.as_slice(),
         [OrderEvent::Accepted { .. }, OrderEvent::Filled { left_book: true, quantity, .. }]
@@ -1284,7 +1268,7 @@ fn the_live_venue_starts_and_trades() {
     venue.submit(ioc("o2", Side::Buy, 79_000.0, 0.5)).unwrap();
     let write = sockets.expect_write();
     sockets.refuse(&write, 55, "Price collar exceeded");
-    let events = wait_for(&mut venue, |events| !events.is_empty());
+    let events = wait_for_events(&mut venue, |events| !events.is_empty());
     assert!(matches!(
         events.as_slice(),
         [OrderEvent::Rejected {
@@ -1362,7 +1346,7 @@ fn a_lost_answer_is_settled_from_the_record_not_resent() {
     assert_eq!(resubscribe["params"]["afterReportNo"], "100");
     sockets.restart_stream();
     sockets.push_fill(fill("t1", &order.client_order_id, "buy", "0.2"));
-    let events = wait_for(&mut venue, |events| events.len() >= 3);
+    let events = wait_for_events(&mut venue, |events| events.len() >= 3);
     assert!(matches!(
         events.as_slice(),
         [
@@ -1399,7 +1383,7 @@ fn a_lost_placement_never_recorded_is_refused_not_resent() {
     sockets.close_trading();
     sockets.expect_subscribe();
     sockets.restart_stream();
-    let events = wait_for(&mut venue, |events| !events.is_empty());
+    let events = wait_for_events(&mut venue, |events| !events.is_empty());
     assert!(matches!(
         events.as_slice(),
         [OrderEvent::Rejected {
@@ -1444,7 +1428,7 @@ fn shutdown_cancels_what_rests() {
     let write = sockets.expect_write();
     let order = placed(&write);
     sockets.answer(&write, ack(&order.client_order_id, "0.5", "0", "0.5", 9));
-    wait_for(&mut venue, |events| !events.is_empty());
+    wait_for_events(&mut venue, |events| !events.is_empty());
     drop(venue);
     let cancel = api.expect("/seq/tx");
     assert_eq!(cancel_target(&cancel.body), order.client_order_id);
@@ -1496,7 +1480,7 @@ fn recovery_drains_replayed_fill_of_resting_order() {
     let write = sockets.expect_write();
     let order = placed(&write);
     sockets.answer(&write, ack(&order.client_order_id, "0.5", "0", "0.5", 9));
-    let events = wait_for(&mut venue, |events| !events.is_empty());
+    let events = wait_for_events(&mut venue, |events| !events.is_empty());
     assert!(matches!(events.as_slice(), [OrderEvent::Accepted { .. }]));
 
     // Disconnect while resting; the order fills while away.
@@ -1509,7 +1493,7 @@ fn recovery_drains_replayed_fill_of_resting_order() {
     sockets.restart_stream();
     sockets.push_fill(fill("t_away", &order.client_order_id, "buy", "0.5"));
 
-    let events = wait_for(&mut venue, |events| !events.is_empty());
+    let events = wait_for_events(&mut venue, |events| !events.is_empty());
     assert!(matches!(
         events.as_slice(),
         [OrderEvent::Filled { quantity, left_book: true, .. }] if (*quantity - 0.5).abs() < 1e-9
@@ -1601,4 +1585,110 @@ fn a_future_counter_fill_on_our_channel_is_fatal() {
         .on_orders_frame(&stream.fill(fill("t_future", &cl, "buy", "0.1")), NOW)
         .unwrap_err();
     assert!(error.message().contains("did not place"), "{error}");
+}
+
+#[test]
+fn generated_native_recovery_history() {
+    let mut orders = orders();
+    send_one(&mut orders, gtc("test", Side::Buy, 70000., 0.5));
+    orders.exposure().unwrap().replay(0.1);
+}
+
+#[test]
+fn resting_placement_waits_for_executions_even_when_cancel_succeeds() {
+    let mut orders = orders();
+    let (id, order) = send_one(&mut orders, gtc("q1", Side::Buy, 70_000.0, 0.5));
+    let cl = &order.client_order_id;
+    orders
+        .on_reply(id, Reply::Result(ack(cl, "0.5", "0.2", "0.3", 9)), NOW)
+        .unwrap();
+    assert!(orders.awaiting_fills());
+    assert_eq!(orders.cancel(&cancel("q1")), CancelAction::Queued);
+    let cancel_id = orders.take_sends(NOW)[0].id;
+    let events = orders
+        .on_reply(
+            cancel_id,
+            Reply::Result(json!({"type":"cancelApplied","txId":"0xdef"})),
+            NOW,
+        )
+        .unwrap();
+    assert!(events.is_empty());
+    assert!(orders.awaiting_evidence());
+    let mut stream = Stream::new();
+    let report = json!({"orderId":"perp:1:9","clOrdId":cl,"status":"cancelled","filledSize":"0.2","remainingSize":"0"});
+    assert!(frame_events(&mut orders, stream.order(report)).is_empty());
+    let events = frame_events(&mut orders, stream.fill(fill("t1", cl, "buy", "0.2")));
+    assert!(
+        matches!(&events[..], [OrderEvent::Filled { left_book:false, .. }, OrderEvent::CancelAccepted {transaction_hash:Some(tx),..}] if tx == "0xdef")
+    );
+    assert!(!orders.awaiting_evidence());
+}
+
+#[test]
+fn invalid_fill_does_not_consume_trade_id_or_move_position() {
+    let mut orders = orders();
+    let (id, order) = send_one(&mut orders, gtc("q1", Side::Buy, 70_000., 0.5));
+    let cl = &order.client_order_id;
+    orders
+        .on_reply(id, Reply::Result(ack(cl, "0.5", "0", "0.5", 9)), NOW)
+        .unwrap();
+    assert!(orders.on_fill(&fill("t", cl, "buy", "0.6"), NOW).is_err());
+    assert_eq!(orders.position(), 0);
+    assert_eq!(
+        orders
+            .on_fill(&fill("t", cl, "buy", "0.5"), NOW)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(orders.position(), 50_000_000);
+}
+
+#[test]
+fn cancellation_report_still_releases_order_when_cancel_reply_is_lost() {
+    let mut orders = orders();
+    let (id, order) = send_one(&mut orders, gtc("q1", Side::Buy, 70_000., 0.5));
+    let cl = &order.client_order_id;
+    orders
+        .on_reply(id, Reply::Result(ack(cl, "0.5", "0", "0.5", 9)), NOW)
+        .unwrap();
+    assert_eq!(orders.cancel(&cancel("q1")), CancelAction::Queued);
+    assert_eq!(orders.take_sends(NOW).len(), 1);
+    let report = json!({"orderId":"perp:1:9","clOrdId":cl,"status":"cancelled","filledSize":"0","remainingSize":"0"});
+    assert!(frame_events(&mut orders, Stream::new().order(report)).is_empty());
+    let events = plain(orders.settle_lost_cancel(&"q1".into(), NOW));
+    assert!(matches!(
+        &events[..],
+        [
+            OrderEvent::CancelRejected { .. },
+            OrderEvent::Expired { .. }
+        ]
+    ));
+}
+
+#[test]
+fn reported_fills_prevent_rejection_before_the_placement_answer() {
+    for path in ["reply", "rejected", "absent"] {
+        let mut orders = orders();
+        let (id, order) = send_one(&mut orders, gtc("q1", Side::Buy, 70000., 0.5));
+        let report = json!({"orderId":"perp:1:9","clOrdId":order.client_order_id,"status":"open","filledSize":"0.2","remainingSize":"0.3"});
+        assert!(frame_events(&mut orders, Stream::new().order(report)).is_empty());
+        assert!(orders.awaiting_fills());
+        let result = match path {
+            "reply" => orders.on_reply(
+                id,
+                Reply::Error {
+                    code: 55,
+                    message: "refused".into(),
+                },
+                NOW,
+            ),
+            "rejected" => {
+                orders.settle_lost_placement(&"q1".into(), Some(&json!({"status":"rejected"})), NOW)
+            }
+            _ => orders.settle_lost_placement(&"q1".into(), None, NOW),
+        };
+        assert!(result.is_err(), "{path}");
+        assert!(orders.awaiting_fills());
+    }
 }

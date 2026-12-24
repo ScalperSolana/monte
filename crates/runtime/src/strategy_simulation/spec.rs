@@ -6,6 +6,7 @@ use monte_engine::SourceExchange;
 use monte_execution::FeeBps;
 use monte_market_data::replay::{
     recorded_base_asset, recorded_kraken_futures_definition, recorded_size_rules,
+    size_units_for_step,
 };
 use monte_simulator::{
     KrakenFuturesRules, LighterAccountType, OrderBookExchangeSimulator,
@@ -210,8 +211,8 @@ impl SimulationSpec {
             );
         }
         spec.validate_with_registry(validation_registry)?;
+        spec.fees = resolve_fees(&spec.simulators, &raw.fees_bps)?;
         let order_rules = spec.resolve_order_rules(&futures_sizes)?;
-        let fees = resolve_fees(&spec.simulators, &raw.fees_bps)?;
         let simulated: BTreeSet<&InstrumentId> = spec
             .simulators
             .iter()
@@ -245,7 +246,6 @@ impl SimulationSpec {
         })?;
         Ok(Self {
             order_rules,
-            fees,
             gas,
             funding,
             ..spec
@@ -268,11 +268,32 @@ impl SimulationSpec {
             .chain(self.size_steps.keys())
             .chain(self.min_order_notionals.keys())
             .collect();
+        // A signal-only feed can seed strategy state from a prior listing
+        // just as a simulated instrument can seed the exchange book.
+        let mut window = None;
         let mut rules = BTreeMap::new();
-        for instrument in instruments {
-            let recorded = if SourceExchange::from_instrument(instrument)
-                == SourceExchange::KrakenFutures
+        for instrument in instruments
+            .iter()
+            .copied()
+            .chain(self.instruments.iter().filter(|id| {
+                !instruments.contains(id)
+                    && SourceExchange::from_instrument(id) == SourceExchange::Phoenix
+            }))
+        {
+            let recorded = if SourceExchange::from_instrument(instrument) == SourceExchange::Phoenix
             {
+                let (start, end) = *window.get_or_insert_with(|| super::run::replay_window(self));
+                let sizes = monte_market_data::replay::recorded_phoenix_size_rules(
+                    &self.market_data_root,
+                    instrument.as_str(),
+                    start,
+                    end,
+                )?;
+                if !instruments.contains(instrument) {
+                    continue;
+                }
+                sizes.unwrap_or_default()
+            } else if SourceExchange::from_instrument(instrument) == SourceExchange::KrakenFutures {
                 futures_sizes.get(instrument).copied().unwrap_or_default()
             } else {
                 recorded_size_rules(&self.market_data_root, instrument.as_str())
@@ -700,8 +721,8 @@ pub(crate) fn validate_order_size_inputs(
     min_order_notionals: &BTreeMap<InstrumentId, f64>,
 ) -> Result<()> {
     for (instrument, step) in size_steps {
-        if size_units(*step).is_none() {
-            bail!("size_steps.{instrument} must be one over a whole number, not {step}");
+        if size_units_for_step(*step).is_none() {
+            bail!("size_steps.{instrument} must be 1/N or a whole number, not {step}");
         }
     }
     if let Some((instrument, minimum)) = min_order_notionals
@@ -720,21 +741,12 @@ pub(crate) fn build_order_rules(
     min_notional: Option<f64>,
 ) -> OrderSizeRules {
     OrderSizeRules {
-        size_units: size_step.and_then(size_units),
+        size_units: size_step.and_then(size_units_for_step),
         min_notional: min_notional
             .or_else(|| hyperliquid::min_order_notional(instrument.as_str()))
             .unwrap_or(0.0),
         min_quantity: 0.0,
     }
-}
-
-/// The size units per unit of an instrument whose size step is `step`:
-/// `1 / step`, which must be a whole number, as `100_000` for 0.00001.
-pub(crate) fn size_units(step: f64) -> Option<f64> {
-    let units = 1.0 / step;
-    let whole = units.round();
-    (step.is_finite() && step > 0.0 && whole >= 1.0 && (units - whole).abs() <= whole * 1e-9)
-        .then_some(whole)
 }
 
 #[cfg(test)]
@@ -814,12 +826,13 @@ mod tests {
     }
 
     #[test]
-    fn a_size_step_is_one_over_a_whole_number_of_units() {
-        assert_eq!(size_units(0.00001), Some(100_000.0));
-        assert_eq!(size_units(0.00000001), Some(100_000_000.0));
-        assert_eq!(size_units(1.0), Some(1.0));
-        for step in [0.3, 2.0, 0.0, -0.01, f64::NAN] {
-            assert_eq!(size_units(step), None, "{step}");
+    fn a_size_step_is_one_over_a_whole_number_or_a_whole_number() {
+        assert_eq!(size_units_for_step(0.00001), Some(100_000.0));
+        assert_eq!(size_units_for_step(0.00000001), Some(100_000_000.0));
+        assert_eq!(size_units_for_step(1.0), Some(1.0));
+        assert_eq!(size_units_for_step(100.0), Some(0.01));
+        for step in [0.3, 2.5, 0.0, -0.01, f64::NAN, f64::INFINITY] {
+            assert_eq!(size_units_for_step(step), None, "{step}");
         }
     }
 
@@ -1221,7 +1234,7 @@ mod tests {
 
     /// NEWVENUE is a venue this build has no `SourceExchange` for.
     /// Databento sends only the top of the book. Malformed Pendle symbols
-    /// and Phoenix markets have no fill model.
+    /// have no fill model.
     #[test]
     fn rejects_a_simulator_on_a_venue_it_cannot_queue_on() {
         for instrument in [
@@ -1230,7 +1243,6 @@ mod tests {
             "PYTH.METAL.XAUUSD",
             "PENDLE.143.INVALID",
             "PENDLELOB.143.INVALID",
-            "PHOENIX.SOLUSDCP",
         ] {
             let message = simulation_error(instrument);
             assert!(
@@ -1287,6 +1299,7 @@ mod tests {
     #[test]
     fn accepts_venue_time_with_explicit_fees() {
         for instrument in [
+            "PHOENIX.SOLUSDCP",
             "POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172",
             "TRAVIX.BTCUSDCP",
             "UPBIT.BTCKRW",
@@ -1688,6 +1701,45 @@ mod tests {
 
     fn simulation_error(instrument: &str) -> String {
         format!("{:#}", simulation_spec(instrument).unwrap_err())
+    }
+
+    #[test]
+    fn replay_records_the_effective_mode_during_an_external_hold() {
+        use crate::strategy_simulation::records::record_latest_metrics_and_state;
+        use monte_strategy::{RuntimeBuildOptions, StrategyEngine, StrategyMode, StrategyRunner};
+
+        let config = monte_config::StrategyConfig::from_json(
+            r#"{
+            "actors": [{"id":"Quoter:q","type":"Quoter","valuation":"Midpoint:fair",
+                "instrument":"KURU1.MONUSDC","quantity":1,"iterations_widen":50,
+                "iterations_max":100,"baseline_edge_bps":2,"prop_skew_entry":0.5,
+                "prop_skew_exit":0.25,"prop_maintain":0.3}],
+            "signals": [{"id":"Midpoint:fair","type":"Midpoint","instrument":"KURU1.MONUSDC"}],
+            "feeds": [{"instrument":"KURU1.MONUSDC"}],
+            "pnl_monitor_params": {"drawdown_reduce":1,"drawdown_shutdown":2}
+        }"#,
+        )
+        .unwrap();
+        let engine = StrategyEngine::from_config(
+            &config,
+            &RuntimeBuildOptions::new(0.01),
+            &monte_signals::SignalRegistry::with_builtins(),
+        )
+        .unwrap();
+        let mut runner = StrategyRunner::new(
+            engine,
+            monte_execution::RecordingExecutionVenue::new(),
+            monte_post_trade::InMemoryPostTradeSink::new(),
+        );
+        let key = runner.engine.strategy.register_hold("feed");
+        runner.hold(key, 1).unwrap();
+        runner.engine.strategy.state.reset_to_normal();
+        let mut records = Vec::new();
+        record_latest_metrics_and_state(1, None, &runner.engine.strategy, &mut None, &mut records);
+        assert_eq!(records[0].mode, StrategyMode::Stopped);
+        runner.lift(key, 2).unwrap();
+        record_latest_metrics_and_state(2, None, &runner.engine.strategy, &mut None, &mut records);
+        assert_eq!(records[1].mode, runner.engine.strategy.state.mode);
     }
 
     fn minimal_strategy_json() -> &'static str {

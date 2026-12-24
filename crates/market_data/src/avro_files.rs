@@ -356,8 +356,14 @@ pub fn write_segment_spool_event(
                     tmp_path.display()
                 )
             })?;
-        write_spool_payload(&mut file, &payload).with_context(|| {
+        serde_json::to_writer(&mut file, &payload).with_context(|| {
             format!("failed to write segment spool event {}", tmp_path.display())
+        })?;
+        file.write_all(b"\n").with_context(|| {
+            format!(
+                "failed to finish segment spool event {}",
+                tmp_path.display()
+            )
         })?;
         file.sync_all().with_context(|| {
             format!("failed to sync segment spool event {}", tmp_path.display())
@@ -370,18 +376,6 @@ pub fn write_segment_spool_event(
             event_path.display()
         )
     })?;
-    Ok(())
-}
-
-/// Write a spool event's JSON and its newline in one write. Written
-/// straight to the file, the JSON went out a token at a time, 37 writes an
-/// event; on storage that stalls each write, that made every segment's close
-/// slow. The bytes are the same, and the event is still synced before its
-/// rename makes it visible.
-fn write_spool_payload(out: &mut impl Write, payload: &serde_json::Value) -> Result<()> {
-    let mut bytes = serde_json::to_vec(payload)?;
-    bytes.push(b'\n');
-    out.write_all(&bytes)?;
     Ok(())
 }
 
@@ -822,41 +816,6 @@ mod tests {
         });
         assert_eq!(fs::read_dir(&spool).unwrap().count(), threads * per_thread);
         fs::remove_dir_all(spool).unwrap();
-    }
-
-    /// A spool event is one write of its JSON line, whatever its length.
-    #[test]
-    fn a_spool_event_is_written_in_one_write() {
-        struct Counting {
-            writes: usize,
-            bytes: Vec<u8>,
-        }
-        impl Write for Counting {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.writes += 1;
-                self.bytes.extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let payload = json!({
-            "schema_version": 1,
-            "local_path": "/data/market_data/phoenix/events/SOLUSDCP/2026/12/20/1_2.avro",
-            "segment_start_ns": 1_797_720_300_000_000_000_i64,
-            "segment_end_ns": 1_797_721_120_547_374_015_i64,
-            "created_at": "2026-12-20T08:00:00.000Z",
-        });
-        let mut out = Counting {
-            writes: 0,
-            bytes: Vec::new(),
-        };
-        write_spool_payload(&mut out, &payload).unwrap();
-        assert_eq!(out.writes, 1);
-        let mut expected = serde_json::to_vec(&payload).unwrap();
-        expected.push(b'\n');
-        assert_eq!(out.bytes, expected);
     }
 
     #[test]

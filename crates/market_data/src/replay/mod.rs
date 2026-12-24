@@ -39,7 +39,6 @@ mod qfex;
 mod sequenced;
 mod receive_time;
 pub(crate) mod recorded_markets;
-mod recording_gaps;
 pub(crate) mod segments;
 mod size_rules;
 mod tardis;
@@ -70,7 +69,7 @@ pub use tardis_prefetch::tardis_prefetch_coverage;
 pub use generic::{HistoricalArchiveSource, HistoricalFeedSource};
 pub use size_rules::{
     RecordedSizeRules, recorded_base_asset, recorded_kraken_futures_definition,
-    recorded_size_rules, units_per_step,
+    recorded_phoenix_size_rules, recorded_size_rules, size_units_for_step, units_per_step,
 };
 
 use crate::aftermath_perps::replay::AftermathPerpsHistoricalSource;
@@ -842,6 +841,7 @@ impl HistoricalMarketDataReader {
         } else {
             match exchange {
                 "KURU1" => load!(KuruHistoricalSource),
+                "ASTER" => load!(SequencedSource::single("aster", exchange)),
                 "EDGEX" => load!(SequencedSource::perps("edgex", exchange)),
                 "ONDO" => load!(SequencedSource::perps("ondo", exchange)),
                 "GATE" => load!(SequencedSource::both("gate", exchange)),

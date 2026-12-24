@@ -1,8 +1,8 @@
 {
   "type": "record",
   "name": "MarketEvent",
-  "namespace": "trade.phoenix.marketdata.v1",
-  "doc": "Phoenix Perpetuals public websocket market data event row stored in an Avro Object Container File. Books are whole l2Book images (bypassExecutionBand unset) and trades are taker trades from the trades channel.",
+  "namespace": "com.phoenix.marketdata.v1",
+  "doc": "Phoenix Eternal market data event row (top-50 unified L2 book snapshot, level delta, or per-fill trade) stored in an Avro Object Container File.",
   "fields": [
     {
       "name": "eventType",
@@ -11,38 +11,57 @@
         "name": "EventType",
         "symbols": ["Reserved0", "Snapshot", "L2Update", "Trade"]
       },
-      "doc": "Valid binary enum codes are Snapshot=1, L2Update=2, Trade=3. Reserved0 is invalid. Phoenix writes no L2Update: every l2Book message is a whole book."
+      "doc": "Valid binary enum codes are Snapshot=1, L2Update=2, Trade=3. Reserved0 is invalid."
     },
     {
       "name": "sequenceNumber",
       "type": "long",
-      "doc": "Writer-local monotonic publisher sequence number per instrument: the live envelope that carried the row."
+      "doc": "Writer-local monotonic sequence number preserving deterministic event order per market."
+    },
+    {
+      "name": "sourceSequence",
+      "type": ["null", "long"],
+      "default": null,
+      "doc": "Phoenix sequence number: `l2_book.sequence_number` for end-of-slot book snapshots or `trades.trade_sequence_number` for trades."
     },
     {
       "name": "timestampNs",
       "type": "long",
-      "doc": "Phoenix's own timestamp (whole Unix seconds on both channels) in Unix epoch nanoseconds. An empty unseed snapshot carries the venue time of the crossed image it replaces."
+      "doc": "Solana slot timestamp in Unix epoch nanoseconds (exposed as venue_timestamp_ns)."
     },
     {
       "name": "receivedTimestampNs",
       "type": "long",
-      "doc": "Local socket-read receive time in Unix epoch nanoseconds: the replay clock."
+      "doc": "Local receive time in Unix epoch nanoseconds (synthetic sub-second slot clock for historical S3 Parquet backfills)."
     },
     {
       "name": "symbol",
       "type": "string",
-      "doc": "Instrument symbol after the PHOENIX. prefix, for example SOLUSDCP."
+      "doc": "Native Phoenix market symbol, for example SOL, BTC, or NVDA."
     },
     {
       "name": "slot",
-      "type": "long",
-      "doc": "Solana slot of the book image or trade. 0 on an empty book the recorder made itself, with no venue image behind it: a book gone stale, or the empty book before a run's first trade of the market."
+      "type": ["null", "long"],
+      "default": null,
+      "doc": "Solana slot number when known."
     },
     {
       "name": "slotIndex",
       "type": ["null", "int"],
       "default": null,
-      "doc": "Phoenix's index within the slot. (slot, slotIndex) orders a market's events; book images that step back are dropped. Null on a book image Phoenix sent without one (its SDK marks the index optional; never seen live): within its slot such an image is kept in the order it came. Null also on an empty book the recorder made itself (slot 0). Trades always carry one. Files written before this field was nullable hold a plain int, which a reader with this schema reads as the int branch."
+      "doc": "Transaction index within the slot (null for end-of-slot book images)."
+    },
+    {
+      "name": "instructionIndex",
+      "type": ["null", "int"],
+      "default": null,
+      "doc": "Instruction index within the transaction for trade fills."
+    },
+    {
+      "name": "eventIndex",
+      "type": ["null", "int"],
+      "default": null,
+      "doc": "Event index within the instruction for trade fills."
     },
     {
       "name": "payload",
@@ -124,71 +143,13 @@
                 "name": "TradeSide",
                 "symbols": ["Reserved0", "Buy", "Sell"]
               },
-              "doc": "Aggressor (taker) side: Phoenix side bid is Buy, ask is Sell."
+              "doc": "Aggressor (taker) side (`Buy` consumes asks, `Sell` consumes bids)."
             },
-            {
-              "name": "price",
-              "type": "double",
-              "doc": "quoteLots / baseLots in USDC per base unit: a VWAP over numFills, which can fall between ticks."
-            },
-            {
-              "name": "size",
-              "type": "double",
-              "doc": "baseLots in base units."
-            },
-            {
-              "name": "tradeId",
-              "type": "string",
-              "doc": "tradeSequenceNumber as decimal text."
-            },
-            {
-              "name": "tradeSequenceNumber",
-              "type": "long",
-              "doc": "Phoenix's per-market trade counter: +1 per trade, across connections."
-            },
-            {
-              "name": "numFills",
-              "type": "int",
-              "doc": "Maker fills the taker order made."
-            },
-            {
-              "name": "taker",
-              "type": "string",
-              "doc": "Taker authority, base58."
-            },
-            {
-              "name": "baseLots",
-              "type": "long",
-              "doc": "Exact base lots filled (baseLotsFilled)."
-            },
-            {
-              "name": "quoteLots",
-              "type": "long",
-              "doc": "Exact quote lots filled (quoteLotsFilled; one quote lot is 10^-6 USDC)."
-            },
-            {
-              "name": "feeInQuoteLots",
-              "type": "long",
-              "doc": "Exchange fee the taker paid, in quote lots."
-            },
-            {
-              "name": "builderAuthority",
-              "type": ["null", "string"],
-              "default": null,
-              "doc": "flightMarketFee.builderAuthority, when the trade paid a builder fee."
-            },
-            {
-              "name": "builderFeeInQuoteLots",
-              "type": ["null", "long"],
-              "default": null,
-              "doc": "flightMarketFee.feeInQuoteLots, when the trade paid a builder fee."
-            },
-            {
-              "name": "builderTradeEventIndex",
-              "type": ["null", "int"],
-              "default": null,
-              "doc": "flightMarketFee.tradeEventIndex, when the trade paid a builder fee."
-            }
+            { "name": "price", "type": "double" },
+            { "name": "size", "type": "double" },
+            { "name": "tradeId", "type": "string" },
+            { "name": "liquiditySource", "type": ["null", "string"], "default": null },
+            { "name": "isLiquidation", "type": ["null", "boolean"], "default": null }
           ]
         }
       ],

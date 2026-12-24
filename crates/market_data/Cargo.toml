@@ -7,6 +7,7 @@ license.workspace = true
 
 [features]
 profiling = ["monte-engine/profiling", "monte-signals/profiling"]
+mip16-backfill = []
 
 [dependencies]
 monte-core.workspace = true
@@ -40,12 +41,12 @@ tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", 
 tokio-tungstenite.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 monte-config.workspace = true
 monte-execution.workspace = true
 monte-post-trade.workspace = true
 monte-simulator.workspace = true
 monte-strategy.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

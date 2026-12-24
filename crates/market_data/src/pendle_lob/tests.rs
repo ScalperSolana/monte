@@ -304,7 +304,6 @@ fn live_packets_are_the_packets_replay_builds_and_chunk_splits_match() {
             let before_ns = (now_timestamp_ns().unwrap() - 60_000_000_000) as u64;
             run_until_done(&runtime, run_from_env).expect_err("closed by server");
             let after_ns = (now_timestamp_ns().unwrap() + 60_000_000_000) as u64;
-            std::thread::sleep(Duration::from_millis(300));
 
             let market_data = root.join("market_data");
             let files = segment_files(&market_data.join("pendlelob"));
@@ -317,17 +316,7 @@ fn live_packets_are_the_packets_replay_builds_and_chunk_splits_match() {
 
             for inst_name in [SUSDE_PT, SUSDE_YT] {
                 let instrument = InstrumentId::from(inst_name);
-                let envelopes: Vec<_> = payloads
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter_map(|payload| {
-                        crate::live_consume::parse_market_data_envelope(payload)
-                            .ok()
-                            .flatten()
-                    })
-                    .filter(|env| env.meta.instrument == instrument)
-                    .collect();
+                let envelopes = crate::test_env::captured_envelopes(&payloads, inst_name, 5);
                 let sequences: Vec<_> = envelopes
                     .iter()
                     .map(|env| env.meta.publisher_sequence)
@@ -868,7 +857,6 @@ fn onchain_order_filled_v2_streams_live_and_replays_matching_nats_byte_for_byte(
             let before_ns = (now_timestamp_ns().unwrap() - 60_000_000_000) as u64;
             run_until_done(&runtime, run_from_env).unwrap();
             let after_ns = (now_timestamp_ns().unwrap() + 60_000_000_000) as u64;
-            std::thread::sleep(Duration::from_millis(300));
 
             let reader = HistoricalMarketDataReader::new(Some(root.join("market_data"))).unwrap();
 
@@ -891,21 +879,14 @@ fn onchain_order_filled_v2_streams_live_and_replays_matching_nats_byte_for_byte(
                 ),
             ] {
                 let instrument = InstrumentId::from(inst_name);
-                let live_packets: Vec<_> = payloads
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter_map(|payload| {
-                        crate::live_consume::parse_market_data_envelope(payload)
-                            .ok()
-                            .flatten()
-                    })
-                    .filter(|env| env.meta.instrument == instrument)
-                    .filter_map(|env| env.packet)
-                    .collect();
                 let replayed = reader
                     .load_packets(&instrument, before_ns, after_ns)
                     .unwrap();
+                let live_packets: Vec<_> =
+                    crate::test_env::captured_envelopes(&payloads, inst_name, replayed.len())
+                        .into_iter()
+                        .filter_map(|env| env.packet)
+                        .collect();
                 assert_eq!(
                     live_packets, replayed,
                     "{inst_name}: live envelopes must match Avro replay byte for byte"
@@ -1052,15 +1033,7 @@ fn make_susde_index_log(block_hex: &str, tx_hash: &str, log_index_hex: &str, py_
     })
 }
 
-#[test]
-fn delayed_fill_across_segment_rotation_does_not_reopen_finalized_segment() {
-    use super::fills::{NormalizedFill, order_filled_v2_topic};
-    use crate::pendle::events::yt_new_interest_index_topic;
-    use monte_core::Side;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    // Part 1: Deterministic lower-bound check on App::record_trade after
-    // close_expired_writers finalizes a segment.
+fn recorder_with_flushed_snapshot() -> (std::path::PathBuf, super::App, i64, i64) {
     let tmp = std::env::temp_dir().join(format!(
         "monte_pendle_lob_rotation_clamp_{}",
         now_timestamp_ns().unwrap()
@@ -1108,8 +1081,6 @@ fn delayed_fill_across_segment_rotation_does_not_reopen_finalized_segment() {
     .unwrap();
     let base_ns = (now_timestamp_ns().unwrap() / 1_000_000_000 + 2) * 1_000_000_000;
     let snap_ts = base_ns + 100_000_000;
-    let stale_fill_ts = base_ns + 900_000_000; // inside segment [base, base+1s)
-    let rotation_ts = base_ns + 1_050_000_000; // finalizes [base, base+1s)
     super::record_snapshot(
         &mut app.instruments[0],
         snap_ts,
@@ -1124,6 +1095,21 @@ fn delayed_fill_across_segment_rotation_does_not_reopen_finalized_segment() {
         }],
     );
     app.flush_all().unwrap();
+    (tmp, app, base_ns, snap_ts)
+}
+
+#[test]
+fn delayed_fill_across_segment_rotation_does_not_reopen_finalized_segment() {
+    use super::fills::{NormalizedFill, order_filled_v2_topic};
+    use crate::pendle::events::yt_new_interest_index_topic;
+    use monte_core::Side;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // Part 1: Deterministic lower-bound check on App::record_trade after
+    // close_expired_writers finalizes a segment.
+    let (tmp, mut app, base_ns, _) = recorder_with_flushed_snapshot();
+    let stale_fill_ts = base_ns + 900_000_000; // inside segment [base, base+1s)
+    let rotation_ts = base_ns + 1_050_000_000; // finalizes [base, base+1s)
     app.close_expired_writers(rotation_ts).unwrap();
     // Stale fill from before the rotation must be clamped to >= rotation_ts,
     // landing in the next segment rather than reopening the finalized file.
@@ -1983,68 +1969,8 @@ fn separately_flushed_snapshot_and_delayed_trade_replay_separately() {
 
     use monte_core::Side;
 
-    let tmp = std::env::temp_dir().join(format!(
-        "monte_pendle_lob_rotation_clamp_{}",
-        now_timestamp_ns().unwrap()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp);
-    let schema = Box::leak(Box::new(
-        apache_avro::Schema::parse_str(include_str!("../../schemas/pendle_lob_event.avsc"))
-            .unwrap(),
-    ));
-    let def = MarketDefinition {
-        schema_version: 1,
-        instrument: SUSDE_PT.to_owned(),
-        chain_id: 143,
-        token_kind: monte_venues::pendle::definition::PendleTokenKind::Pt,
-        market_address: SUSDE_MARKET.to_owned(),
-        sy_address: "0xd1279361528c3c4588506e1746f81175dfa5f64e".to_owned(),
-        pt_address: "0x39148079bca3abf3f3b40f6f1c1b1ae1f2927d13".to_owned(),
-        yt_address: "0xd0d72f0a23031dd3c7994fe340aa8551736c4efd".to_owned(),
-        accounting_asset_address: "0x5d3a1ff2b6bab83b63cd9ad0787074081a52ef34".to_owned(),
-        pt_symbol: "PT-sUSDE-28JAN2027".to_owned(),
-        sy_symbol: "SY-sUSDE".to_owned(),
-        accounting_asset_symbol: "USDe".to_owned(),
-        pt_decimals: 18,
-        sy_decimals: 18,
-        accounting_asset_decimals: 18,
-        expiry: 1_801_094_400,
-        precision_decimal: 3,
-    };
-    let inst_cfg = super::config::InstrumentConfig::from_definition(&def).unwrap();
-    let cfg = super::config::Config {
-        data_dir: tmp.join("pendlelob"),
-        ws_url: "ws://127.0.0.1:1".to_owned(),
-        run_seconds: None,
-        segment_duration: Some(Duration::from_secs(1)),
-        avro_codec: crate::recorder_common::AvroCodecChoice::Null,
-        silence_limit: Duration::from_secs(5),
-        instruments: vec![inst_cfg],
-        fill_chains: Vec::new(),
-    };
-    let mut app = super::App::from_config_with_publisher(
-        cfg,
-        schema,
-        crate::live_publish::BestEffortNatsPublisher::disabled(),
-    )
-    .unwrap();
-    let base_ns = (now_timestamp_ns().unwrap() / 1_000_000_000 + 2) * 1_000_000_000;
-    let snap_ts = base_ns + 100_000_000;
+    let (tmp, mut app, base_ns, snap_ts) = recorder_with_flushed_snapshot();
     let stale_fill_ts = snap_ts - 1;
-    super::record_snapshot(
-        &mut app.instruments[0],
-        snap_ts,
-        app.last_rotation_ns,
-        vec![crate::level_events::Level {
-            price: 0.99,
-            size: 100.0,
-        }],
-        vec![crate::level_events::Level {
-            price: 0.995,
-            size: 100.0,
-        }],
-    );
-    app.flush_all().unwrap();
     super::record_trade(
         &mut app.instruments[0],
         stale_fill_ts,
@@ -2074,4 +2000,179 @@ fn separately_flushed_snapshot_and_delayed_trade_replay_separately() {
         2,
         "two separately flushed envelopes should replay as two packets"
     );
+}
+
+#[test]
+fn multichain_expand_entries_and_resolve_fill_chains_cover_all_nine_chains() {
+    use super::config::{InstrumentConfig, resolve_fill_chains};
+    use crate::test_env::with_env;
+    use monte_venues::evm::chains::MONAD_CHAIN_ID;
+    use monte_venues::pendle::definition::PendleTokenKind;
+
+    // Same market_address across all 9 chains with different precision_decimal per chain
+    // is allowed; conflicting precision on the same (chain_id, market_address) is refused.
+    let precisions = [-3_i8, -2, -1, 0, 1, 2, 3, -3, 3];
+    let entries: Vec<RecordedMarket> = monte_venues::pendle_lob::SUPPORTED_CHAINS
+        .iter()
+        .zip(precisions)
+        .map(|(&chain_id, precision_decimal)| RecordedMarket {
+            chain_id,
+            market_address: SUSDE_MARKET.to_owned(),
+            kind: RecordedKind::Both,
+            precision_decimal,
+            expected_instrument: None,
+            expected_pt_instrument: None,
+            expected_yt_instrument: None,
+        })
+        .collect();
+    assert_eq!(expand_entries(entries).unwrap().len(), 18);
+
+    assert!(
+        expand_entries(vec![
+            RecordedMarket {
+                chain_id: 196,
+                market_address: SUSDE_MARKET.to_owned(),
+                kind: RecordedKind::Pt,
+                precision_decimal: 3,
+                expected_instrument: None,
+                expected_pt_instrument: None,
+                expected_yt_instrument: None,
+            },
+            RecordedMarket {
+                chain_id: 196,
+                market_address: SUSDE_MARKET.to_ascii_uppercase(),
+                kind: RecordedKind::Yt,
+                precision_decimal: 2,
+                expected_instrument: None,
+                expected_pt_instrument: None,
+                expected_yt_instrument: None,
+            },
+        ])
+        .is_err()
+    );
+
+    let instruments: Vec<InstrumentConfig> = monte_venues::pendle_lob::SUPPORTED_CHAINS
+        .iter()
+        .map(|&chain_id| {
+            let def = MarketDefinition {
+                schema_version: 1,
+                instrument: format!("PENDLELOB.{chain_id}.PT_SUSDE_28JAN2027_9BF15C"),
+                chain_id,
+                token_kind: PendleTokenKind::Pt,
+                market_address: SUSDE_MARKET.to_owned(),
+                sy_address: "0xd1279361528c3c4588506e1746f81175dfa5f64e".to_owned(),
+                pt_address: "0x39148079bca3abf3f3b40f6f1c1b1ae1f2927d13".to_owned(),
+                yt_address: "0xd0d72f0a23031dd3c7994fe340aa8551736c4efd".to_owned(),
+                accounting_asset_address: "0x5d3a1ff2b6bab83b63cd9ad0787074081a52ef34".to_owned(),
+                pt_symbol: "PT-sUSDE-28JAN2027".to_owned(),
+                sy_symbol: "SY-sUSDE".to_owned(),
+                accounting_asset_symbol: "USDe".to_owned(),
+                pt_decimals: 18,
+                sy_decimals: 18,
+                accounting_asset_decimals: 18,
+                expiry: 1_801_094_400,
+                precision_decimal: 3,
+            };
+            InstrumentConfig::from_definition(&def).unwrap()
+        })
+        .collect();
+
+    with_env(
+        &[
+            ("PENDLE_LOB_ENABLE_FILLS", Some("true")),
+            ("PENDLE_LOB_LIMIT_ROUTER", None),
+            ("ETHEREUM_RPC_URL", None),
+            ("BSC_RPC_URL", None),
+            ("RPC_URL", None),
+            ("XLAYER_RPC_URL", None),
+            ("HYPEREVM_RPC_URL", None),
+            ("ROBINHOOD_RPC_URL", None),
+            ("BASE_RPC_URL", None),
+            ("PLASMA_RPC_URL", None),
+            ("ARBITRUM_RPC_URL", None),
+        ],
+        || {
+            let chains = resolve_fill_chains(&instruments, Duration::from_secs(60)).unwrap();
+            assert_eq!(chains.len(), 9);
+            for cfg in chains {
+                assert_eq!(cfg.limit_router, monte_venues::pendle_lob::LIMIT_ROUTER);
+                assert!(cfg.http_url.starts_with("https://"), "chain {}", cfg.chain_id);
+                let expected_range = if cfg.chain_id == MONAD_CHAIN_ID { 100 } else { 400 };
+                assert_eq!(cfg.max_block_range, expected_range, "chain {}", cfg.chain_id);
+            }
+        },
+    );
+}
+
+#[test]
+fn normalize_fill_handles_mixed_sy_pt_decimals_and_routed_settlements() {
+    use super::fills::{LimitOrderType, RawOrderFilledV2, normalize_fill};
+    use monte_core::Side;
+    use monte_venues::pendle::definition::PendleTokenKind;
+    use num_bigint::BigUint;
+
+    let sy_addr = "0x3333333333333333333333333333333333333333";
+    let usdc_addr = "0x4444444444444444444444444444444444444444";
+    let yt_addr = "0x2222222222222222222222222222222222222222";
+
+    // X Layer SY-sUSDat: sy=18, pt=6, pyIndex ~ 1.0534e6. Direct-SY YT_FOR_SY + routed non-SY.
+    let py_index = BigUint::from(1_053_400u64);
+    let py_raw = BigUint::from(100_000_000u64); // 100.0 PT/YT (6 dec)
+    let yt_direct = RawOrderFilledV2 {
+        block_number: 1,
+        transaction_index: 0,
+        log_index: 0,
+        tx_hash: "0xabc".to_owned(),
+        order_type: LimitOrderType::YtForSy,
+        yt_address: yt_addr.to_owned(),
+        token: sy_addr.to_owned(),
+        net_input_from_maker: py_raw.clone(),
+        net_output_to_maker: BigUint::from(4_746_535_029_428_517_182u128),
+        notional_volume: BigUint::ZERO,
+    };
+    let yt_fill = normalize_fill(&yt_direct, &py_index, sy_addr, 6, PendleTokenKind::Yt)
+        .unwrap()
+        .unwrap();
+    assert_eq!(yt_fill.side, Side::Buy);
+    assert!((yt_fill.size - 100.0).abs() < 1e-9);
+    assert!((yt_fill.price - 0.05).abs() < 1e-9);
+
+    let routed = RawOrderFilledV2 {
+        block_number: 2,
+        transaction_index: 0,
+        log_index: 0,
+        tx_hash: "0xrouted".to_owned(),
+        order_type: LimitOrderType::YtForSy,
+        yt_address: yt_addr.to_owned(),
+        token: usdc_addr.to_owned(),
+        net_input_from_maker: py_raw,
+        net_output_to_maker: BigUint::from(5_000_000u64),
+        notional_volume: BigUint::from(90_184_165_559_141_826_467u128),
+    };
+    let routed_yt = normalize_fill(&routed, &py_index, sy_addr, 6, PendleTokenKind::Yt)
+        .unwrap()
+        .unwrap();
+    assert_eq!(routed_yt.side, Side::Buy);
+    assert!((routed_yt.price - 0.05).abs() < 1e-9);
+
+    // Inverse sy=6 / pt=18 (pyIndex = 10^30).
+    let py_index_inv = BigUint::from(1_000_000_000_000_000_000_000_000_000_000u128);
+    let inv_yt = RawOrderFilledV2 {
+        block_number: 3,
+        transaction_index: 0,
+        log_index: 0,
+        tx_hash: "0xinv".to_owned(),
+        order_type: LimitOrderType::SyForYt,
+        yt_address: yt_addr.to_owned(),
+        token: sy_addr.to_owned(),
+        net_input_from_maker: BigUint::from(5_000_000u64),
+        net_output_to_maker: BigUint::from(100_000_000_000_000_000_000u128),
+        notional_volume: BigUint::ZERO,
+    };
+    let inv_fill = normalize_fill(&inv_yt, &py_index_inv, sy_addr, 18, PendleTokenKind::Yt)
+        .unwrap()
+        .unwrap();
+    assert_eq!(inv_fill.side, Side::Sell);
+    assert!((inv_fill.size - 100.0).abs() < 1e-9);
+    assert!((inv_fill.price - 0.05).abs() < 1e-12);
 }

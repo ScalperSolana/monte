@@ -8,12 +8,28 @@
 //!   price. `midPrice` and `openInterest` are carried on the row as they
 //!   were in that entry: a change in them alone writes nothing, since the
 //!   mid moves with every book image and the book stream has it.
-//! - Every value is the exact JSON text Phoenix sent, never read through a
-//!   float; the mark is also given in whole ticks when it is on the tick.
+//! - Every well-formed value is the exact JSON text Phoenix sent, never read
+//!   through a float; the mark is also given in whole ticks when it is on
+//!   the tick. A malformed oracle, mid or open interest is null on the row,
+//!   and an entry whose mark is malformed, or whose `markPriceSlot` or
+//!   `timestamp` cannot be read, writes no row (see `stats_values`).
 //! - An entry whose frame `(slot, slotIndex)` is behind the newest one the
 //!   market has taken, or at it, writes nothing, by the funding stream's
 //!   order rule (`stats_order`), so a lagging copy cannot write an older
-//!   price after a newer one.
+//!   price after a newer one. Only an entry whose mark is read is placed:
+//!   one with a malformed or absent mark leaves the order as it was, so a
+//!   corrected value at the same `(slot, slotIndex)` is still taken.
+//! - An entry whose `markPriceSlot` is past its own frame's `slot` (a mark
+//!   is computed at or before the slot that carries it), or behind the last
+//!   valid mark's (a stale mark), is refused: it writes no row and is no
+//!   funding step's settlement mark. A frame without a `slot` cannot show
+//!   its mark's slot past it; the next frame with a `slot` below the last
+//!   valid mark's slot shows that it was, and that slot is dropped.
+//! - The same entry again (its `(slot, slotIndex)`, `timestamp`,
+//!   `markPrice` and `markPriceSlot`), as a market asked for alone gets
+//!   while its old stream still sends, is a copy of one of the last few:
+//!   it writes nothing and is neither counted as out of order nor refused
+//!   again.
 //! - An entry without `markPrice` writes nothing. The rule does not lean on
 //!   the funding counter: an entry without one still writes its mark, and
 //!   one whose funding cannot be read does too.
@@ -21,14 +37,26 @@
 //!   forgotten, so the next entry writes one: the rows the failed writer
 //!   dropped do not hold the price back from the new one's files.
 
-use super::funding::{Placed, StatsOrder, WireMarketStats, price_ticks};
-use super::parse::{MarketUnits, WireU64};
+use super::funding::{Placed, StatsKey, StatsOrder, WireMarketStats, price_ticks};
+use super::parse::{MarketUnits, WireU64, excerpt};
+use super::stats_values::{self, Field};
 use super::stream_writer::{Flush, StreamRow, StreamWriter};
 use anyhow::{Context, Result};
 use apache_avro::types::Value;
 use monte_venues::phoenix::VENUE;
-use serde_json::value::RawValue;
+use std::collections::VecDeque;
 use std::time::Duration;
+
+/// Why a mark is refused for its `markPriceSlot` past its frame's `slot`.
+pub(super) const PAST_FRAME: &str = "past its frame's slot";
+
+/// Why a mark is refused for its `markPriceSlot` behind the last valid
+/// mark's.
+pub(super) const BEHIND_LAST: &str = "behind the last valid mark's";
+
+/// How many entries' keys and mark values are kept to tell a copy: copies
+/// from two streams come within a few frames of each other.
+const RECENT: usize = 8;
 
 /// One market's mark writer, and whether it is degraded.
 pub(super) type MarkWriter = StreamWriter<MarkRow>;
@@ -106,6 +134,9 @@ impl StreamRow for MarkRow {
     }
 }
 
+/// An entry's mark, `markPriceSlot` and venue time, read.
+type MarkRead = (String, Option<i64>, i64);
+
 /// What decides whether an entry writes a row: its mark, mark slot and
 /// oracle price.
 type MarkKey = (String, Option<i64>, Option<String>);
@@ -121,11 +152,49 @@ pub(super) struct MarkTracker {
     pub(super) out_of_order: u64,
     /// Entries that came without a `markPrice`.
     pub(super) unmarked: u64,
+    /// Copies of an entry just seen (see [`RECENT`]).
+    pub(super) copies: u64,
+    /// The last entries seen with both keys, their mark values, and whether
+    /// their mark was refused for its `markPriceSlot`.
+    recent: VecDeque<((StatsKey, String), bool)>,
+    /// The highest `markPriceSlot` of a valid mark.
+    mark_slot: Option<i64>,
+    /// Rows written with a well-formed mark off the market's tick, or past
+    /// what an `i64` of ticks holds: `markPriceTicks` is null.
+    pub(super) off_grid: u64,
+}
+
+/// What one entry did to the mark stream (see [`MarkTracker::see`]).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum MarkSeen {
+    /// A valid mark in order: its row, or `None` when it changes nothing in
+    /// the segment; its `markPriceSlot`.
+    Valid {
+        row: Option<MarkRow>,
+        mark_price_slot: Option<i64>,
+    },
+    /// At or behind the newest `(slot, slotIndex)` taken.
+    OutOfOrder,
+    /// A copy of an entry just seen; `stale` when that entry's mark was
+    /// refused for its `markPriceSlot`.
+    Copy { stale: bool },
+    /// No `markPrice`.
+    Unmarked,
+}
+
+/// Why an entry's mark was refused: the field, the reason, and the error
+/// to log.
+#[derive(Debug)]
+pub(super) struct MarkRefused {
+    pub(super) field: &'static str,
+    pub(super) reason: &'static str,
+    pub(super) error: anyhow::Error,
 }
 
 impl MarkTracker {
     /// The row for this entry, or `None` when it carries no mark, is out of
     /// order, or changes nothing in the segment of `segment_start`.
+    #[cfg(test)]
     pub(super) fn observe(
         &mut self,
         entry: &WireMarketStats<'_>,
@@ -135,35 +204,197 @@ impl MarkTracker {
         segment_start: i64,
         units: MarketUnits,
     ) -> Result<Option<MarkRow>> {
-        let slot = slot.map(|s| long(s.0, "stats slot")).transpose()?;
+        match self.see(entry, slot, slot_index, received_ns, segment_start, units) {
+            Ok(MarkSeen::Valid { row, .. }) => Ok(row),
+            Ok(MarkSeen::OutOfOrder | MarkSeen::Unmarked | MarkSeen::Copy { .. }) => Ok(None),
+            Err(refused) => Err(refused.error),
+        }
+    }
+
+    /// What this entry does to the mark stream. A copy of an entry just
+    /// seen is a copy, whatever was made of it. An entry at or behind the
+    /// newest one taken is out of order. Every value is read before the
+    /// entry is placed, so a refused one leaves the order as it was and a
+    /// corrected entry at its key is still taken.
+    pub(super) fn see(
+        &mut self,
+        entry: &WireMarketStats<'_>,
+        slot: Option<WireU64>,
+        slot_index: Option<WireU64>,
+        received_ns: i64,
+        segment_start: i64,
+        units: MarketUnits,
+    ) -> Result<MarkSeen, MarkRefused> {
+        let refused = |field, reason, error| MarkRefused {
+            field,
+            reason,
+            error,
+        };
+        let slot = slot
+            .map(|s| long(s.0, "stats slot"))
+            .transpose()
+            .map_err(|error| refused("slot", "out of range", error))?;
         let slot_index = slot_index
             .map(|i| i32::try_from(i.0).context("stats slotIndex out of range"))
-            .transpose()?;
-        let mark_slot = entry
-            .mark_price_slot
-            .map(|s| long(s.0, "markPriceSlot"))
-            .transpose()?;
-        let venue_ns = long(entry.timestamp.0, "stats timestamp")?
-            .checked_mul(1_000_000_000)
-            .context("stats timestamp out of range")?;
-        if matches!(
-            self.order.place((slot, slot_index)),
-            Placed::Behind | Placed::Same
-        ) {
-            self.out_of_order += 1;
-            return Ok(None);
+            .transpose()
+            .map_err(|error| refused("slotIndex", "out of range", error))?;
+        let key = (slot, slot_index);
+        // The same entry again from a second stream (a market asked for
+        // alone while its old stream still sends) is a copy, not a second
+        // observation. Without both keys a copy cannot be told.
+        let seen = (key.0.is_some() && key.1.is_some()).then(|| (key, entry.mark_text()));
+        if let Some(seen) = &seen
+            && let Some((_, stale)) = self.recent.iter().find(|(recent, _)| recent == seen)
+        {
+            self.copies += 1;
+            return Ok(MarkSeen::Copy { stale: *stale });
         }
-        let Some(mark) = entry.mark_price.map(text) else {
-            self.unmarked += 1;
-            return Ok(None);
+        let verdict = self.judge(entry, key, slot);
+        if let Some(seen) = seen {
+            let stale = matches!(
+                &verdict,
+                Err(refused) if refused.field == "markPriceSlot"
+                    && [PAST_FRAME, BEHIND_LAST].contains(&refused.reason)
+            );
+            if self.recent.len() == RECENT {
+                self.recent.pop_front();
+            }
+            self.recent.push_back((seen, stale));
+        }
+        let (mark, mark_slot, venue_ns) = match verdict? {
+            Ok(read) => read,
+            Err(seen) => return Ok(seen),
         };
-        let key = (mark, mark_slot, entry.oracle_price.map(text));
+        let row = self.row(
+            entry,
+            (mark, mark_slot),
+            (slot, slot_index),
+            (received_ns, venue_ns),
+            segment_start,
+            units,
+        );
+        Ok(MarkSeen::Valid {
+            row,
+            mark_price_slot: mark_slot,
+        })
+    }
+
+    /// An entry that is no copy: its mark, `markPriceSlot` and venue time
+    /// when it is valid and in order (and then placed), else what it is.
+    fn judge(
+        &mut self,
+        entry: &WireMarketStats<'_>,
+        key: StatsKey,
+        frame_slot: Option<i64>,
+    ) -> Result<Result<MarkRead, MarkSeen>, MarkRefused> {
+        // An entry at or behind the newest one taken is a lagging frame,
+        // whatever it holds.
+        if matches!(self.order.placement(key), Placed::Behind | Placed::Same) {
+            self.order.place(key);
+            self.out_of_order += 1;
+            return Ok(Err(MarkSeen::OutOfOrder));
+        }
+        let Some((mark, mark_slot, venue_ns)) = Self::read(entry)? else {
+            self.unmarked += 1;
+            return Ok(Err(MarkSeen::Unmarked));
+        };
+        if let Some(reason) = self.slot_problem(mark_slot, frame_slot) {
+            return Err(MarkRefused {
+                field: "markPriceSlot",
+                reason,
+                error: anyhow::anyhow!(
+                    "{VENUE} markPriceSlot {} is {reason} ({}, last valid {})",
+                    mark_slot.unwrap_or_default(),
+                    frame_slot
+                        .map_or_else(|| "no frame slot".to_owned(), |s| format!("frame slot {s}")),
+                    self.mark_slot
+                        .map_or_else(|| "none".to_owned(), |s| s.to_string())
+                ),
+            });
+        }
+        self.order.place(key);
+        if mark_slot.is_some() {
+            self.mark_slot = mark_slot;
+        }
+        Ok(Ok((mark, mark_slot, venue_ns)))
+    }
+
+    /// Why a mark's `markPriceSlot` cannot be taken, if it cannot: past its
+    /// frame's slot, or behind the last valid mark's. A last slot past this
+    /// frame's came from a frame without a slot and is dropped first.
+    fn slot_problem(
+        &mut self,
+        mark_slot: Option<i64>,
+        frame_slot: Option<i64>,
+    ) -> Option<&'static str> {
+        let mark_slot = mark_slot?;
+        if let Some(frame) = frame_slot {
+            if self.mark_slot.is_some_and(|last| last > frame) {
+                self.mark_slot = None;
+            }
+            if mark_slot > frame {
+                return Some(PAST_FRAME);
+            }
+        }
+        self.mark_slot
+            .is_some_and(|last| mark_slot < last)
+            .then_some(BEHIND_LAST)
+    }
+
+    /// The entry's mark, `markPriceSlot` and venue time, `None` without a
+    /// mark, or why it is refused.
+    fn read(entry: &WireMarketStats<'_>) -> Result<Option<MarkRead>, MarkRefused> {
+        let refused = |field, reason, error| MarkRefused {
+            field,
+            reason,
+            error,
+        };
+        let mark_slot = entry.mark_price_slot().map_err(|error| {
+            let reason = entry.mark_price_slot_problem().unwrap_or("unreadable");
+            refused("markPriceSlot", reason, error)
+        })?;
+        let venue_ns = entry.venue_ns().map_err(|error| {
+            let reason = entry.timestamp_problem().unwrap_or("unreadable");
+            refused("timestamp", reason, error)
+        })?;
+        let mark = match entry.value(Field::MarkPrice) {
+            stats_values::Value::Absent => return Ok(None),
+            stats_values::Value::Malformed { text, reason } => {
+                return Err(refused(
+                    "markPrice",
+                    reason,
+                    anyhow::anyhow!("{VENUE} markPrice {} is malformed: {reason}", excerpt(text)),
+                ));
+            }
+            stats_values::Value::WellFormed(text) => text.to_owned(),
+        };
+        Ok(Some((mark, mark_slot, venue_ns)))
+    }
+
+    /// The row a valid, ordered mark writes, or `None` when it changes
+    /// nothing in the segment of `segment_start`.
+    fn row(
+        &mut self,
+        entry: &WireMarketStats<'_>,
+        (mark, mark_slot): (String, Option<i64>),
+        (slot, slot_index): (Option<i64>, Option<i32>),
+        (received_ns, venue_ns): (i64, i64),
+        segment_start: i64,
+        units: MarketUnits,
+    ) -> Option<MarkRow> {
+        let key = (mark, mark_slot, text(entry, Field::OraclePrice));
         if self
             .last
             .as_ref()
             .is_some_and(|(last, segment)| *last == key && *segment == segment_start)
         {
-            return Ok(None);
+            return None;
+        }
+        // A well-formed mark off the tick, or past what ticks can hold, is
+        // still written, without ticks.
+        let mark_price_ticks = price_ticks(&key.0, units);
+        if mark_price_ticks.is_none() {
+            self.off_grid += 1;
         }
         let row = MarkRow {
             received_ns,
@@ -171,15 +402,15 @@ impl MarkTracker {
             slot,
             slot_index,
             symbol: entry.symbol.to_string(),
-            mark_price_ticks: price_ticks(&key.0, units),
+            mark_price_ticks,
             mark_price: key.0.clone(),
             mark_price_slot: key.1,
             oracle_price: key.2.clone(),
-            mid_price: entry.mid_price.map(text),
-            open_interest: entry.open_interest.map(text),
+            mid_price: text(entry, Field::MidPrice),
+            open_interest: text(entry, Field::OpenInterest),
         };
         self.last = Some((key, segment_start));
-        Ok(Some(row))
+        Some(row)
     }
 
     /// Forget the last row, so the next entry writes one: the market's
@@ -189,9 +420,10 @@ impl MarkTracker {
     }
 }
 
-/// A value's JSON text, exactly as sent.
-fn text(raw: &RawValue) -> String {
-    raw.get().to_owned()
+/// A value's JSON text exactly as sent when it is well formed; `None` when
+/// it is absent or malformed.
+fn text(entry: &WireMarketStats<'_>, field: Field) -> Option<String> {
+    entry.value(field).well_formed().map(str::to_owned)
 }
 
 fn long(value: u64, field: &str) -> Result<i64> {
@@ -229,7 +461,7 @@ mod tests {
         let stats = parse_stats(text).unwrap();
         tracker
             .observe(
-                &stats.stats[0],
+                &stats.entries().next().unwrap().unwrap(),
                 stats.slot,
                 stats.slot_index,
                 at,

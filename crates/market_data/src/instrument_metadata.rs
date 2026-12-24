@@ -34,12 +34,12 @@ struct MetadataFile {
 /// ATLAS's, HelloTrade's
 /// refuses an instrument carrying a contract size, and Databento's records
 /// only US equity datasets, which size in shares. QFEX perpetuals state sizes
-/// directly in the base underlying unit, and Phoenix's books and trades in
-/// base units (a lot is `10^-baseLotsDecimals` of one). KURU1, KURU2, and Crystal decode a
+/// directly in the base underlying unit. KURU1, KURU2, and Crystal decode a
 /// size by the base token's own precision (`size_precision`, a divisor of
 /// `10^base_decimals`).
 const BASE_UNIT_VENUES: &[&str] = &[
     monte_venues::aftermath_perps::definition::VENUE,
+    monte_venues::aster::VENUE,
     monte_venues::atlas::VENUE,
     monte_venues::hyperliquid::VENUE,
     monte_venues::based::VENUE,

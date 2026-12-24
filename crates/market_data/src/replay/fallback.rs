@@ -180,16 +180,10 @@ pub fn shift_packet_timestamps(packet: MarketDataPacket, shift_ns: i64) -> Marke
     if shift_ns == 0 {
         return packet;
     }
-    let updates = packet
-        .into_updates()
-        .into_iter()
-        .map(|mut update| {
-            let shifted = (update.timestamp() as i128 + shift_ns as i128).max(0) as Timestamp;
-            update.set_timestamp(shifted);
-            update
-        })
-        .collect();
-    MarketDataPacket::new(updates)
+    packet.map_updates(|update| {
+        let shifted = (update.timestamp() as i128 + shift_ns as i128).max(0) as Timestamp;
+        update.set_timestamp(shifted);
+    })
 }
 
 /// Fold pre-boundary seed packets (`timestamp < boundary_ns`) from an incoming
@@ -308,10 +302,10 @@ pub fn record_span(spans: &mut Vec<ReplaySourceSpan>, next: ReplaySourceSpan) {
     spans.push(next);
 }
 
-/// Format a nanosecond UTC timestamp as ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`) for
-/// human-readable backfill instructions.
+/// Format a nanosecond UTC timestamp as ISO-8601 (`YYYY-MM-DDTHH:MM:SS[.fff]Z`)
+/// for human-readable backfill instructions.
 pub fn format_utc_iso(ts_ns: i64) -> String {
-    DateTime::from_timestamp_nanos(ts_ns).to_rfc3339_opts(SecondsFormat::Secs, true)
+    DateTime::from_timestamp_nanos(ts_ns).to_rfc3339_opts(SecondsFormat::AutoSi, true)
 }
 
 /// Build an actionable archive-only error message telling the operator how to
@@ -435,8 +429,19 @@ pub(crate) fn plan_replay_spans(
     let primary_colo_owned = primary_colo.map(str::to_owned);
 
     let mut merged = if let Some(primary_dir) = find_primary_market_dir(primary_root, instrument)? {
-        let files = discover_avro_files(&primary_dir, start_i64, end_i64)?;
-        merged_intervals(&files, start_i64, end_i64)
+        // Look past the window, or a rotation gap at its edge has no segment on
+        // the other side to bridge to. A required end must itself be recorded.
+        let from = (start_i64 - PRIMARY_ROTATION_TOLERANCE_NS).max(0);
+        let to = end_i64.saturating_add(if require_end_coverage {
+            1
+        } else {
+            PRIMARY_ROTATION_TOLERANCE_NS
+        });
+        merged_intervals(&discover_avro_files(&primary_dir, from, to)?, from, to)
+            .into_iter()
+            .map(|(start, end)| (start.max(start_i64), end.min(end_i64)))
+            .filter(|(start, end)| start < end)
+            .collect()
     } else {
         Vec::new()
     };

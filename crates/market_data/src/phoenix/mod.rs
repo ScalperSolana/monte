@@ -1,892 +1,312 @@
-//! Phoenix Perpetuals (`PHOENIX`) websocket market data recorder.
-//!
-//! Connects to Phoenix's public websocket (`wss://perp-api.phoenix.trade/v1/ws`)
-//! with one socket for every recorded market and subscribes each market's
-//! `l2Book` (whole book images, `bypassExecutionBand` unset) and `trades`
-//! (one taker order each, with exact lots and a per-market sequence number).
-//! Each book image is archived as a whole-book `LevelPayload::Snapshot`, as
-//! PENDLELOB's are, and each trade as an aggressor `LevelPayload::Trade`,
-//! under `phoenix/events/<SYMBOL>USDCP/`, with the slot and slot index of
-//! each event and the trade's lots beside them. Each socket read is
-//! published per market on NATS through `LiveBatcher`, from the same
-//! payloads.
-//!
-//! The same socket carries one `marketStatsV2` subscription for every
-//! market, read for its funding counter and its mark. Each market's funding
-//! rows go to a second Avro stream, `phoenix/funding/<SYMBOL>USDCP/`, with
-//! the same segments, and a REST task fetches each market's interval start
-//! beside it (see [`funding`]). Its mark and oracle price, with the mid
-//! price and open interest beside them, go to a third,
-//! `phoenix/mark/<SYMBOL>USDCP/`, a row each time the mark, its slot or the
-//! oracle changes (see [`mark`]); an entry's mark is read apart from its
-//! funding, so one never stops the other (an entry the stats stream filter
-//! ignores writes its mark and no funding). Both side streams are archived
-//! only, never published on NATS, and never stop the recorder or feed its
-//! data-silence limit: a market whose funding or mark writer fails is
-//! degraded in that stream alone and gets a new writer after a back-off
-//! (see [`stream_writer`]).
-//!
-//! Markets are resolved at startup from Phoenix's REST market list
-//! (`monte_venues::phoenix::fetch_definitions`); crypto, equity and
-//! commodity markets are recorded, any other is refused. The recorder exits
-//! with an error, finalizing its open segments, when the socket ends, sends
-//! an `error` frame or a channel it did not subscribe, leaves a book or
-//! trades subscription unacked, goes silent, or sends a trade whose
-//! sequence number does not follow the last one on that connection. A
-//! market whose `marketStatsV2` subscription is refused, left out of the
-//! ack, not acked in time or goes silent has no funding recorded and is
-//! asked for again on its own instead (see [`stats_coverage`]). A book
-//! image whose `(slot, slotIndex)` steps back is dropped and counted; a
-//! crossed one, or one with a level that cannot be read or is off the grid,
-//! is archived and published as an empty book for its market alone, so
-//! consumers unseed until the next image. So is a book gone stale: no
-//! accepted image for its limit, or a trade no image follows (see
-//! [`book_freshness`]). A trade that cannot be read still stops the
-//! recorder: trades are not resent, so one is never dropped silently.
-//!
-//! Thin markets send nothing while their book is still (ORCA went 47.5 s in
-//! a 30-minute capture and 48.2 s in a 20-minute recording). Recorders send no heartbeat on
-//! a market's subject, and the live runtime's silence limit is 30 s for
-//! every off-chain feed, so a strategy on a thin Phoenix market sets its own
-//! in its runtime JSON, about 120 s:
-//! `feed_overrides.<instrument>.max_feed_silence_seconds` (see
-//! `docs/architecture/feed-validity.md`).
+//! Phoenix Eternal market data: the live WebSocket recorder (`phoenix_recorder`)
+//! and the segment writer the historical backfill (`phoenix_backfill`, in
+//! `monte-market-data-backfill`) shares with it. Both write Monte's 15-minute
+//! level-based Avro segments under
+//! `{MARKET_DATA_ROOT}/phoenix/events/{symbol}/YYYY/MM/DD/{start_ns}_{end_ns}.avro`.
 
-mod book_freshness;
-mod book_order;
-pub(crate) mod config;
+//!
+//! The optional `phoenix_stats_recorder` archives marketStatsV2 data separately.
+//! Use [check] to reconcile funding and [research] for point-in-time reads.
+
+pub mod archive;
+pub mod check;
+mod config;
 mod events_writer;
 mod funding;
+#[cfg(test)]
+mod funding_test_support;
+#[cfg(test)]
+mod funding_tests;
 mod funding_writer;
+mod grid;
 mod mark;
 mod parse;
-mod record;
+mod recorder;
+pub mod research;
 mod rest_hold;
+mod statistics;
 mod stats_coverage;
-mod stats_record;
+mod stats_values;
+mod stream_health;
 mod stream_writer;
+#[cfg(test)]
+mod tests;
+mod writer_health;
 mod ws;
 
-#[cfg(test)]
-mod alignment_tests;
-#[cfg(test)]
-mod book_tests;
+pub use statistics::run_stats_from_env;
+use statistics::{worth_logging, writer_spec};
+
+const QUOTE_LOT_DECIMALS: u8 = 6;
+
+pub use recorder::run_from_env;
+
+use crate::avro_files::{
+    AvroFileWindow, discover_avro_files_at_or_before, parse_avro_file_name, require_segment_spool,
+};
+use crate::recorded_instruments::load_recorded;
+use crate::recorder_common::{AvroCodecChoice, market_data_root_env, parse_segment_duration_env};
+use crate::replay::recorded_markets::MARKET_DEFINITION_KEY;
+use crate::rotating_writer::{
+    RotatingAvroWriter, RotatingWriterSpec, recover_unfinalized_files_under,
+};
+use anyhow::{Context, Result, bail, ensure};
+use apache_avro::{Codec, Reader, Schema as AvroSchema, types::Value as AvroValue};
+use dotenvy::dotenv;
+use monte_venues::phoenix::{ARCHIVE_DIR, EVENTS_STREAM, MarketDefinition, MarketRequest};
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::Duration;
+
+static EVENT_SCHEMA: OnceLock<AvroSchema> = OnceLock::new();
+
+pub(crate) fn event_schema() -> Result<&'static AvroSchema> {
+    if let Some(schema) = EVENT_SCHEMA.get() {
+        return Ok(schema);
+    }
+    let parsed = AvroSchema::parse_str(include_str!("../../schemas/phoenix_market_event.avsc"))
+        .context("failed to parse Phoenix Avro schema")?;
+    Ok(EVENT_SCHEMA.get_or_init(|| parsed))
+}
+
+/// The recorder settings a historical backfill shares with `phoenix_recorder`.
+#[derive(Clone, Debug)]
+pub struct BackfillEnv {
+    pub market_data_root: PathBuf,
+    pub markets: Vec<MarketRequest>,
+    pub segment_duration: Duration,
+    pub codec: Codec,
+}
+
+/// Loads `.env`, requires the segment spool, claims the Phoenix archive lock
+/// under `MARKET_DATA_ROOT`, and reads the recorded markets, segment duration
+/// and Avro codec from the environment.
+pub fn backfill_env() -> Result<BackfillEnv> {
+    dotenv().ok();
+    require_segment_spool()?;
+    let market_data_root = market_data_root_env();
+    crate::archive_lock::claim(&market_data_root.join(ARCHIVE_DIR))?;
+    Ok(BackfillEnv {
+        markets: load_recorded()?,
+        segment_duration: parse_segment_duration_env()?.unwrap_or(Duration::from_secs(900)),
+        codec: AvroCodecChoice::from_env()?.codec(),
+        market_data_root,
+    })
+}
+
+const LABEL: &str = "Phoenix";
+
+/// Header keys only a backfill writes: the range its run set out to write.
+/// They tell its segments, which a rerun can rebuild, from recorded ones,
+/// which nothing can.
+const BACKFILL_START_KEY: &str = "backfill_start_ns";
+const BACKFILL_END_KEY: &str = "backfill_end_ns";
+
+/// What a backfill segment's header says about the run that wrote it.
+struct BackfillHeader {
+    asset_id: u32,
+    /// Where the run began. It wrote its segments in order, so it had
+    /// finished everything from here to the stop of any segment it finalized.
+    run_start_ns: i64,
+    /// Where the segment stops once finished.
+    stop_ns: i64,
+}
+
+impl BackfillHeader {
+    /// `None` for a file no backfill wrote, or one with no readable header.
+    fn read(path: &Path) -> Option<Self> {
+        let reader = Reader::new(File::open(path).ok()?).ok()?;
+        let metadata = reader.user_metadata();
+        let ns = |key: &str| -> Option<i64> {
+            std::str::from_utf8(metadata.get(key)?).ok()?.parse().ok()
+        };
+        let definition: MarketDefinition =
+            serde_json::from_slice(metadata.get(MARKET_DEFINITION_KEY)?).ok()?;
+        Some(Self {
+            asset_id: definition.asset_id,
+            run_start_ns: ns(BACKFILL_START_KEY)?,
+            stop_ns: ns("window_end_ns")?.min(ns(BACKFILL_END_KEY)?),
+        })
+    }
+}
+
+fn segments(market_dir: &Path) -> Result<Vec<AvroFileWindow>> {
+    let mut segments: Vec<_> = discover_avro_files_at_or_before(market_dir, i64::MAX)?
+        .iter()
+        .filter_map(|path| parse_avro_file_name(path))
+        .collect();
+    segments.sort_by_key(|segment| segment.start_ns);
+    Ok(segments)
+}
+
+fn remove_unfinished_segment(path: &Path) -> Result<()> {
+    eprintln!(
+        "{LABEL}: removing {}, left unfinished by an earlier backfill",
+        path.display()
+    );
+    fs::remove_file(path).with_context(|| format!("failed to remove {}", path.display()))
+}
+
+/// How far earlier backfills of this listing already finished
+/// `[start_ns, end_ns)`, counting from its start.
+///
+/// Errors when anything else in the range is already on disk, since writing
+/// over it would leave two segments covering one time.
+fn backfilled_until(market_dir: &Path, asset_id: u32, start_ns: i64, end_ns: i64) -> Result<i64> {
+    let mut done_ns = start_ns;
+    let mut cut_short = Vec::new();
+    for segment in segments(market_dir)? {
+        if segment.start_ns >= end_ns || segment.stop_ns.is_some_and(|stop| stop <= start_ns) {
+            continue;
+        }
+        let header = BackfillHeader::read(&segment.path).filter(|h| h.asset_id == asset_id);
+        match (header, segment.stop_ns) {
+            // The recorder's startup recovery named an unfinished backfill
+            // segment for its last row, which can be partway through a slot.
+            (Some(header), Some(stop_ns))
+                if stop_ns < header.stop_ns && segment.start_ns >= start_ns =>
+            {
+                cut_short.push(segment.path);
+            }
+            (Some(header), Some(stop_ns))
+                if stop_ns == header.stop_ns && header.run_start_ns <= done_ns =>
+            {
+                done_ns = done_ns.max(stop_ns);
+            }
+            _ => bail!(
+                "{} already covers part of the backfill range [{start_ns}, {end_ns}) for asset_id \
+                 {asset_id}, which is finished only up to {done_ns}; backfill the time around that \
+                 segment, or move it out of the archive",
+                segment.path.display()
+            ),
+        }
+    }
+    for path in cut_short {
+        remove_unfinished_segment(&path)?;
+    }
+    Ok(done_ns)
+}
+
+/// One market's backfilled Phoenix event segments over a fixed range, written
+/// as `phoenix_recorder` writes them: the Phoenix event schema, and the market
+/// definition in each file's header.
+///
+/// A segment is `<start_ns>.avro` until it is complete, then renamed to
+/// `<start_ns>_<stop_ns>.avro`, so a finalized name always means a whole
+/// segment.
+pub struct EventSegmentWriter {
+    writer: RotatingAvroWriter,
+    start_ns: i64,
+    end_ns: i64,
+}
+
+impl EventSegmentWriter {
+    /// Opens the part of `[start_ns, end_ns)` that earlier backfills of this
+    /// listing have not finished, or `None` if they finished all of it.
+    /// Finalized segments are kept as they are. A segment an interrupted
+    /// backfill left open is removed, to be written again whole.
+    pub fn resume(
+        market_data_root: &Path,
+        definition: &MarketDefinition,
+        codec: Codec,
+        start_ns: i64,
+        end_ns: i64,
+        segment_duration: Duration,
+    ) -> Result<Option<Self>> {
+        ensure!(
+            start_ns < end_ns,
+            "invalid Phoenix backfill range [{start_ns}, {end_ns})"
+        );
+        let dataset_dir = market_data_root.join(ARCHIVE_DIR).join(EVENTS_STREAM);
+        let market_dir = dataset_dir.join(definition.symbol());
+        // Before recovery, which would finalize and announce them as if a
+        // recording had stopped there.
+        for segment in segments(&market_dir)? {
+            if segment.stop_ns.is_none() && BackfillHeader::read(&segment.path).is_some() {
+                remove_unfinished_segment(&segment.path)?;
+            }
+        }
+        recover_unfinalized_files_under(&market_dir, codec, LABEL);
+        let start_ns = backfilled_until(&market_dir, definition.asset_id, start_ns, end_ns)?;
+        if start_ns >= end_ns {
+            return Ok(None);
+        }
+
+        let definition_json = serde_json::to_string(definition)
+            .context("failed to serialize Phoenix MarketDefinition")?;
+        let writer = RotatingAvroWriter::new(RotatingWriterSpec {
+            schema: event_schema()?,
+            codec,
+            dataset_dir,
+            market_dir: definition.symbol().to_owned(),
+            metadata: vec![
+                (MARKET_DEFINITION_KEY.to_owned(), definition_json),
+                (BACKFILL_START_KEY.to_owned(), start_ns.to_string()),
+                (BACKFILL_END_KEY.to_owned(), end_ns.to_string()),
+            ],
+            recording_start_ns: start_ns,
+            segment_duration: Some(segment_duration),
+            label: LABEL,
+        });
+        Ok(Some(Self {
+            writer,
+            start_ns,
+            end_ns,
+        }))
+    }
+
+    /// The first time still to be written.
+    pub fn start_ns(&self) -> i64 {
+        self.start_ns
+    }
+
+    /// The end of the range, exclusive.
+    pub fn end_ns(&self) -> i64 {
+        self.end_ns
+    }
+
+    /// Appends one event record, filed by its `receivedTimestampNs`, which
+    /// must be in `[start_ns, end_ns)`.
+    pub fn append(&mut self, received_ns: i64, event: AvroValue) -> Result<()> {
+        ensure!(
+            (self.start_ns..self.end_ns).contains(&received_ns),
+            "Phoenix event at {received_ns} is outside the backfill range [{}, {})",
+            self.start_ns,
+            self.end_ns
+        );
+        self.writer.append(received_ns, event)
+    }
+
+    /// Finalizes the open segment at the end of the range.
+    pub fn close(&mut self) -> Result<()> {
+        self.writer.close_at(self.end_ns)
+    }
+}
+
+fn funding_schema() -> Result<&'static AvroSchema> {
+    static SCHEMA: OnceLock<AvroSchema> = OnceLock::new();
+    if let Some(schema) = SCHEMA.get() {
+        return Ok(schema);
+    }
+    let parsed = AvroSchema::parse_str(include_str!("../../schemas/phoenix_funding.avsc"))
+        .context("failed to parse Phoenix funding schema")?;
+    Ok(SCHEMA.get_or_init(|| parsed))
+}
+
+fn mark_schema() -> Result<&'static AvroSchema> {
+    static SCHEMA: OnceLock<AvroSchema> = OnceLock::new();
+    if let Some(schema) = SCHEMA.get() {
+        return Ok(schema);
+    }
+    let parsed = AvroSchema::parse_str(include_str!("../../schemas/phoenix_mark.avsc"))
+        .context("failed to parse Phoenix mark schema")?;
+    Ok(SCHEMA.get_or_init(|| parsed))
+}
+
 #[cfg(test)]
 mod coverage_tests;
 #[cfg(test)]
-mod events_writer_tests;
+mod retry_ack_tests;
 #[cfg(test)]
-mod freshness_tests;
-#[cfg(test)]
-mod funding_tests;
-#[cfg(test)]
-mod mark_tests;
-#[cfg(test)]
-mod outage_tests;
-#[cfg(test)]
-mod silence_tests;
-#[cfg(test)]
-mod tests;
-
-use crate::avro_files::live_segment_start_for;
-use crate::background_avro_writer::BackgroundAvroWriter;
-use crate::live_publish::{
-    BestEffortNatsPublisher, LiveBatcher, LiveEnvelopeHeader, new_publisher_session_id,
-};
-use crate::recorder_common::{ShutdownSignal, now_timestamp_ns, rest_client};
-use crate::recorder_websocket::{DEFAULT_SILENCE_LIMIT, drain_ready_frames};
-use crate::rotating_writer::RotatingWriterSpec;
-use anyhow::{Context, Result, bail};
-use apache_avro::{Codec, Schema};
-use book_freshness::{BookFreshness, BookLimits};
-use book_order::BookOrder;
-use config::{Config, MarketConfig};
-use dotenvy::dotenv;
-use events_writer::FeedStop;
-use funding::{AnchorCounters, AnchorPolicy, FundingTracker};
-use funding_writer::{FundingSpec, FundingWriter};
-use futures_util::StreamExt;
-use mark::{MarkTracker, MarkWriter};
-use monte_venues::phoenix::VENUE;
-use parse::{WireFrame, parse_frame};
-use record::{record_book, record_trades, record_unreadable_book, unseed_stale_book};
-use stats_coverage::{Change, StatsCoverage};
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use stream_writer::StreamSpec;
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
-use tokio::time::{Duration, Instant, interval, sleep_until};
-use ws::Subscriptions;
-
-/// How long one market may send no frame at all while the socket carries
-/// others' before the recorder warns. The thinnest market recorded (ORCA)
-/// has gone about 50 s without an image; the data-silence limit only sees
-/// the whole socket go quiet, and a stale book is unseeded on its own
-/// limits (see [`book_freshness`]). A warning only: the recorder goes on.
-const MARKET_SILENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 600 });
-
-/// How long the `marketStatsV2` subscription may cover no market at all,
-/// its retries on the socket failing too, before the recorder ends the run
-/// so that its service restarts it and subscribes again on a new socket.
-/// Funding is not recorded meanwhile, so it must not last until someone
-/// restarts the recorder by hand; the restart costs the book a few seconds.
-/// While some market is covered, the others are only retried and warned
-/// about.
-const FUNDING_RETRY: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 900 });
-
-/// When a market last sent something, and whether the recorder has warned
-/// that it went quiet. Each silence past the limit is warned about once,
-/// counted, and its end noted.
-struct SilenceWatch {
-    last: Instant,
-    warned: bool,
-    silences: u64,
-}
-
-impl SilenceWatch {
-    fn new(now: Instant) -> Self {
-        Self {
-            last: now,
-            warned: false,
-            silences: 0,
-        }
-    }
-
-    /// Something arrived at `now`: how long the silence lasted, if it was
-    /// one the recorder had warned about.
-    fn heard(&mut self, now: Instant) -> Option<Duration> {
-        let lasted = self
-            .warned
-            .then(|| now.saturating_duration_since(self.last));
-        self.last = now;
-        self.warned = false;
-        lasted
-    }
-
-    /// Whether the market has, as of `now`, just been quiet for more than
-    /// `limit`: true once per silence.
-    fn went_silent(&mut self, now: Instant, limit: Duration) -> bool {
-        if self.warned || now.saturating_duration_since(self.last) <= limit {
-            return false;
-        }
-        self.warned = true;
-        self.silences += 1;
-        true
-    }
-}
-
-pub async fn run_from_env() -> Result<()> {
-    dotenv().ok();
-
-    let config = Config::from_env().await?;
-    crate::archive_lock::claim(&config.data_dir)?;
-    let schema = Box::leak(Box::new(
-        Schema::parse_str(include_str!("../../schemas/phoenix_market_event.avsc"))
-            .context("failed to parse PHOENIX Avro schema")?,
-    ));
-    let funding_schema = Box::leak(Box::new(
-        Schema::parse_str(include_str!("../../schemas/phoenix_funding.avsc"))
-            .context("failed to parse PHOENIX funding Avro schema")?,
-    ));
-    let mark_schema = Box::leak(Box::new(
-        Schema::parse_str(include_str!("../../schemas/phoenix_mark.avsc"))
-            .context("failed to parse PHOENIX mark Avro schema")?,
-    ));
-    App::from_config(config, schema, funding_schema, mark_schema)?
-        .run()
-        .await
-}
-
-struct MarketRuntime {
-    config: MarketConfig,
-    live: LiveBatcher,
-    writer: BackgroundAvroWriter,
-    /// The newest book image's `(slot, slotIndex)`, and the images dropped
-    /// for stepping back or taken without a known order.
-    books: BookOrder,
-    /// The newest trade's sequence number on this connection.
-    last_trade: Option<u64>,
-    /// Crossed images replaced with an empty book.
-    crossed_books: u64,
-    /// Images with a level that could not be read, off the grid, not
-    /// positive or out of order, replaced with an empty book.
-    bad_books: u64,
-    /// The `phoenix/funding/` stream: rows held until the read is published.
-    funding: FundingWriter,
-    tracker: FundingTracker,
-    /// The `phoenix/mark/` stream, beside funding and independent of it:
-    /// rows held until the read is published.
-    mark: MarkWriter,
-    mark_tracker: MarkTracker,
-    /// When this market's last frame came, accepted or not.
-    data_watch: SilenceWatch,
-    /// When its last accepted image and valid trade came, and whether its
-    /// book has gone stale (see [`book_freshness`]).
-    freshness: BookFreshness,
-    /// The receive time of its last archived row.
-    last_received_ns: i64,
-}
-
-fn writer_spec(
-    stream: &str,
-    schema: &'static Schema,
-    codec: Codec,
-    data_dir: PathBuf,
-    market: &MarketConfig,
-    recording_start_ns: i64,
-    segment_duration: Option<Duration>,
-) -> RotatingWriterSpec {
-    let mut metadata = vec![
-        ("exchange".to_owned(), VENUE.to_owned()),
-        ("stream".to_owned(), stream.to_owned()),
-        ("symbol".to_owned(), market.instrument_symbol.clone()),
-        ("venue_symbol".to_owned(), market.venue_symbol.clone()),
-        (
-            "market_definition".to_owned(),
-            market.definition_json.clone(),
-        ),
-    ];
-    if stream == "events" {
-        metadata.push(("execution_band".to_owned(), ws::EXECUTION_BAND.to_owned()));
-    }
-    RotatingWriterSpec {
-        schema,
-        codec,
-        dataset_dir: data_dir.join(stream),
-        market_dir: market.market_dir.clone(),
-        metadata,
-        recording_start_ns,
-        segment_duration,
-        label: VENUE,
-    }
-}
-
-struct App {
-    config: Config,
-    markets: Vec<MarketRuntime>,
-    /// When a book or trade last arrived.
-    last_data: Instant,
-    subscriptions: Option<Subscriptions>,
-    recording_start_ns: i64,
-    segment_duration_ns: Option<i64>,
-    /// Markets whose counter just stepped, for the anchor task to chase.
-    funding_steps: Option<mpsc::UnboundedSender<funding::StepSeen>>,
-    /// Where the anchor task will send its anchors, until it starts.
-    anchors_tx: Option<mpsc::UnboundedSender<funding::Anchor>>,
-    anchor_task: Option<JoinHandle<()>>,
-    anchor_counters: Arc<AnchorCounters>,
-    /// `marketStatsV2` frames or entries that could not be read.
-    bad_stats: u64,
-    /// `marketStatsV2` entries whose mark could not be read.
-    bad_marks: u64,
-    /// Each market's `marketStatsV2` subscription, once sent.
-    stats: Option<StatsCoverage>,
-    /// Anchors not written because their market's stats were not
-    /// subscribed.
-    uncovered_anchors: u64,
-    /// Where every writer's last segment of the run ends.
-    feed_stop: FeedStop,
-}
-
-impl App {
-    fn from_config(
-        config: Config,
-        schema: &'static Schema,
-        funding_schema: &'static Schema,
-        mark_schema: &'static Schema,
-    ) -> Result<Self> {
-        let publisher = BestEffortNatsPublisher::from_env("phoenix-market-data-writer");
-        let recording_start_ns = now_timestamp_ns()?;
-        let publisher_session_id = new_publisher_session_id("phoenix");
-        let feed_stop = FeedStop::default();
-        let markets = config
-            .markets
-            .iter()
-            .map(|market| {
-                Ok(MarketRuntime {
-                    config: market.clone(),
-                    live: LiveBatcher::new(
-                        publisher.clone(),
-                        LiveEnvelopeHeader::for_market(
-                            VENUE,
-                            &market.instrument_symbol,
-                            Some("perp"),
-                            &publisher_session_id,
-                        ),
-                    ),
-                    writer: events_writer::spawn(
-                        &config,
-                        schema,
-                        market,
-                        recording_start_ns,
-                        &feed_stop,
-                    )?,
-                    books: BookOrder::default(),
-                    last_trade: None,
-                    crossed_books: 0,
-                    bad_books: 0,
-                    funding: FundingWriter::open(
-                        FundingSpec {
-                            schema: funding_schema,
-                            codec: config.avro_codec.codec(),
-                            data_dir: config.data_dir.clone(),
-                            market: market.clone(),
-                            segment_duration: config.segment_duration,
-                            stop: feed_stop.clone(),
-                            timed_flush: config.events_flush,
-                        },
-                        recording_start_ns,
-                    )?,
-                    tracker: FundingTracker::new(&market.venue_symbol, market.units),
-                    mark: MarkWriter::open(
-                        StreamSpec {
-                            schema: mark_schema,
-                            codec: config.avro_codec.codec(),
-                            data_dir: config.data_dir.clone(),
-                            market: market.clone(),
-                            segment_duration: config.segment_duration,
-                            stop: feed_stop.clone(),
-                            timed_flush: config.events_flush,
-                        },
-                        recording_start_ns,
-                    )?,
-                    mark_tracker: MarkTracker::default(),
-                    data_watch: SilenceWatch::new(Instant::now()),
-                    freshness: BookFreshness::new(BookLimits {
-                        max_age: config.book_max_age.of(&market.venue_symbol),
-                        after_trade: config.book_after_trade.of(&market.venue_symbol),
-                    }),
-                    last_received_ns: 0,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let segment_duration_ns = config
-            .segment_duration
-            .map(|duration| duration.as_nanos().min(i64::MAX as u128) as i64);
-        Ok(Self {
-            config,
-            markets,
-            last_data: Instant::now(),
-            subscriptions: None,
-            recording_start_ns,
-            segment_duration_ns,
-            funding_steps: None,
-            anchors_tx: None,
-            anchor_task: None,
-            anchor_counters: Arc::new(AnchorCounters::default()),
-            bad_stats: 0,
-            bad_marks: 0,
-            stats: None,
-            uncovered_anchors: 0,
-            feed_stop,
-        })
-    }
-
-    /// Start the task that fetches each market's REST anchor once every
-    /// book and trades subscription is acked and some market's stats are
-    /// subscribed: until then, nothing on the socket needs an anchor, and
-    /// its requests would compete with the handshake. It fetches every
-    /// market; an uncovered market's anchors are not written.
-    fn start_anchor_task_when_ready(&mut self) -> Result<()> {
-        let ready = self
-            .subscriptions
-            .as_ref()
-            .is_some_and(Subscriptions::book_and_trades_acked)
-            && self.stats.as_ref().is_some_and(StatsCoverage::any_covered);
-        if !ready {
-            return Ok(());
-        }
-        let Some(anchors_tx) = self.anchors_tx.take() else {
-            return Ok(());
-        };
-        let (steps_tx, steps_rx) = mpsc::unbounded_channel();
-        let symbols = self
-            .markets
-            .iter()
-            .map(|market| market.config.venue_symbol.clone())
-            .collect();
-        let mut policy = AnchorPolicy::default();
-        if let Some(gap) = self.config.anchor_request_gap {
-            policy.request_gap = gap;
-        }
-        self.anchor_task = Some(tokio::spawn(funding::poll_anchors(
-            funding::http_fetch(
-                rest_client(VENUE)?,
-                self.config.api_url.clone(),
-                policy.request_timeout,
-            ),
-            symbols,
-            policy,
-            || now_timestamp_ns().unwrap_or_default(),
-            rest_hold::SavedHold::at(&self.config.data_dir),
-            Arc::clone(&self.anchor_counters),
-            steps_rx,
-            anchors_tx,
-        )));
-        self.funding_steps = Some(steps_tx);
-        Ok(())
-    }
-
-    fn segment_start(&self, timestamp_ns: i64) -> i64 {
-        live_segment_start_for(
-            timestamp_ns,
-            self.recording_start_ns,
-            self.segment_duration_ns,
-        )
-    }
-
-    async fn run(mut self) -> Result<()> {
-        let result = self.run_loop().await;
-        // The run's last segments end here, however long closing them takes.
-        if let Ok(stopped_ns) = now_timestamp_ns() {
-            self.feed_stop.set(stopped_ns);
-        }
-        if let Some(task) = self.anchor_task.take() {
-            task.abort();
-        }
-        self.funding_steps = None;
-        for market in &mut self.markets {
-            market.funding.begin_exit();
-            market.mark.begin_exit();
-        }
-        let flush_result = self.flush_all();
-        let close_result = events_writer::close_all(&mut self.markets);
-        for market in &self.markets {
-            if let Some(line) = record::freshness_report(market) {
-                eprintln!("{line}");
-            }
-            if market.data_watch.silences > 0 {
-                eprintln!(
-                    "{VENUE} {}: went {} times without a frame for over {}s",
-                    market.config.venue_symbol,
-                    market.data_watch.silences,
-                    MARKET_SILENCE.as_secs()
-                );
-            }
-            let books = &market.books;
-            if books.stale > 0
-                || books.unindexed > 0
-                || market.crossed_books > 0
-                || market.bad_books > 0
-            {
-                eprintln!(
-                    "{VENUE} {}: dropped {} book images that stepped back in (slot, slotIndex); {} came without a slotIndex, {} taken in the order they came within their slot; unseeded {} crossed ones and {} with a bad level",
-                    market.config.venue_symbol,
-                    books.stale,
-                    books.unindexed,
-                    books.unordered,
-                    market.crossed_books,
-                    market.bad_books
-                );
-            }
-        }
-        if let Some(stats) = &self.stats {
-            for line in stats.report(Instant::now()) {
-                eprintln!("{line}");
-            }
-        }
-        for market in &self.markets {
-            for line in [market.funding.report(), market.mark.report()]
-                .into_iter()
-                .flatten()
-            {
-                eprintln!("{line}");
-            }
-        }
-        let counters = &self.anchor_counters;
-        let stepped_back: u64 = self
-            .markets
-            .iter()
-            .map(|market| market.tracker.stepped_back())
-            .sum();
-        let stalls: u64 = self
-            .markets
-            .iter()
-            .map(|market| market.tracker.stalls())
-            .sum();
-        let duplicates: u64 = self
-            .markets
-            .iter()
-            .map(|market| market.tracker.duplicates())
-            .sum();
-        let conflicts: u64 = self
-            .markets
-            .iter()
-            .map(|market| market.tracker.conflicts())
-            .sum();
-        let (silences, silence_limit) = self
-            .stats
-            .as_ref()
-            .map_or((0, self.config.stats_silence), |stats| {
-                (stats.silences(), stats.silence_limit())
-            });
-        let [unslotted, unindexed, unordered] = self
-            .markets
-            .iter()
-            .map(|market| market.tracker.unkeyed())
-            .fold([0; 3], |sum, each| {
-                std::array::from_fn(|i| sum[i] + each[i])
-            });
-        eprintln!(
-            "{VENUE} funding: {} unreadable marketStatsV2 frames or entries, {stepped_back} entries skipped for stepping back, {unslotted} without a slot and {unindexed} without a slotIndex ({unordered} taken in the order they came), {duplicates} exact duplicates ignored, {conflicts} conflicting counters skipped, {stalls} chains broken by a stall, {silences} stats silences over {}s, {} anchors of uncovered markets not written; anchor requests failed {}, rate limited {}, gave up chasing {}, non-hourly intervals {}",
-            self.bad_stats,
-            silence_limit.as_secs(),
-            self.uncovered_anchors,
-            counters.failures.load(Ordering::Relaxed),
-            counters.rate_limited.load(Ordering::Relaxed),
-            counters.gave_up.load(Ordering::Relaxed),
-            counters.non_hourly.load(Ordering::Relaxed)
-        );
-        let [out_of_order, unmarked] = self
-            .markets
-            .iter()
-            .map(|market| {
-                [
-                    market.mark_tracker.out_of_order,
-                    market.mark_tracker.unmarked,
-                ]
-            })
-            .fold([0; 2], |sum, each| [sum[0] + each[0], sum[1] + each[1]]);
-        eprintln!(
-            "{VENUE} mark: {} marketStatsV2 entries whose mark could not be read, {out_of_order} entries at or behind the newest (slot, slotIndex) skipped, {unmarked} without a markPrice",
-            self.bad_marks
-        );
-        result.and(flush_result).and(close_result)
-    }
-
-    async fn run_loop(&mut self) -> Result<()> {
-        let mut shutdown = ShutdownSignal::new()?;
-        let (anchors_tx, mut anchors) = mpsc::unbounded_channel();
-        self.anchors_tx = Some(anchors_tx);
-        let mut anchors_open = true;
-        let (mut ws, receive_clock) = ws::connect(&self.config.ws_url).await?;
-        let symbols: Vec<String> = self
-            .markets
-            .iter()
-            .map(|market| market.config.venue_symbol.clone())
-            .collect();
-        self.subscriptions = Some(Subscriptions::subscribe(&mut ws, &symbols).await?);
-        self.stats = Some(
-            StatsCoverage::sent(&symbols, Instant::now()).silent_after(self.config.stats_silence),
-        );
-        self.last_data = Instant::now();
-
-        let stop_at = self
-            .config
-            .run_seconds
-            .map(|duration| Instant::now() + duration);
-        let mut rotate_tick = interval(Duration::from_secs(1));
-        rotate_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut last_message = Instant::now();
-        loop {
-            tokio::select! {
-                _ = rotate_tick.tick() => {
-                    self.check_liveness(last_message)?;
-                    self.unseed_stale_books()?;
-                    if let Some((unsubscribe, symbols)) = self.check_stats()? {
-                        for old in unsubscribe {
-                            eprintln!("{VENUE} funding: unsubscribing marketStatsV2 of {}, a stream no market takes entries from now", old.join(", "));
-                            ws::unsubscribe_stats(&mut ws, &old).await?;
-                        }
-                        eprintln!(
-                            "{VENUE} funding: asking Phoenix again for marketStatsV2 of {}",
-                            symbols.join(", ")
-                        );
-                        ws::subscribe_stats(&mut ws, &symbols).await?;
-                    }
-                    self.close_expired_writers(now_timestamp_ns()?)?;
-                    self.check_stream_writers()?;
-                }
-                _ = shutdown.recv() => break,
-                anchor = anchors.recv(), if anchors_open => match anchor {
-                    Some(anchor) => self.record_anchor(anchor)?,
-                    None => anchors_open = false,
-                },
-                _ = async {
-                    if let Some(stop_at) = stop_at {
-                        sleep_until(stop_at).await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => break,
-                message = ws.next() => {
-                    last_message = Instant::now();
-                    drain_ready_frames(
-                        &mut ws,
-                        &receive_clock,
-                        message,
-                        VENUE,
-                        |text, received_ns| self.handle_text(text, received_ns),
-                    )
-                    .await?;
-                    // Publish the read's envelopes, then queue its rows.
-                    self.flush_all()?;
-                    self.start_anchor_task_when_ready()?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Any frame, a server ping included, keeps the socket alive for
-    /// [`DEFAULT_SILENCE_LIMIT`]; Phoenix pings every 30 s. Pings alone do
-    /// not keep it alive for longer than the data silence limit, and every
-    /// book and trades subscription must be acked within the handshake
-    /// timeout. One market gone quiet while others send is warned about,
-    /// never fatal (a market's stats gone quiet: see [`stats_coverage`]).
-    fn check_liveness(&mut self, last_message: Instant) -> Result<()> {
-        if last_message.elapsed() > DEFAULT_SILENCE_LIMIT {
-            bail!(
-                "{VENUE} websocket silent for {}s",
-                DEFAULT_SILENCE_LIMIT.as_secs()
-            );
-        }
-        if self.last_data.elapsed() > self.config.data_silence {
-            bail!(
-                "{VENUE} websocket sent no book or trade for {}s",
-                self.config.data_silence.as_secs()
-            );
-        }
-        if let Some(subscriptions) = &self.subscriptions {
-            subscriptions.check_deadline()?;
-        }
-        let now = Instant::now();
-        for market in &mut self.markets {
-            if market.data_watch.went_silent(now, MARKET_SILENCE)
-                && worth_logging(market.data_watch.silences)
-            {
-                eprintln!(
-                    "{VENUE} {}: WARNING: no frame in {}s while the socket carries other markets; still recording ({} such silences so far)",
-                    market.config.venue_symbol,
-                    MARKET_SILENCE.as_secs(),
-                    market.data_watch.silences
-                );
-            }
-        }
-        Ok(())
-    }
-
-    /// Settle an overdue `marketStatsV2` request and repeat the warning for
-    /// markets still uncovered; end the run when no market has been covered
-    /// for [`FUNDING_RETRY`], so that a restart subscribes again. Returns
-    /// the streams to unsubscribe first, and the markets to ask for again
-    /// now.
-    #[allow(clippy::type_complexity)]
-    fn check_stats(&mut self) -> Result<Option<(Vec<Vec<String>>, Vec<String>)>> {
-        let now = Instant::now();
-        let Some(stats) = &mut self.stats else {
-            return Ok(None);
-        };
-        let (changes, retry) = stats.tick(now);
-        let retry = retry.map(|symbols| (stats.take_unsubscribes(), symbols));
-        let alert = stats.alert(now);
-        let off_for = stats.none_covered_for(now);
-        self.apply_stats_changes(changes);
-        if let Some(alert) = alert {
-            eprintln!("{alert}");
-        }
-        if off_for.is_some_and(|off_for| off_for > FUNDING_RETRY) {
-            bail!(
-                "{VENUE} funding has covered no market for {}s; ending the run so a restart subscribes again",
-                FUNDING_RETRY.as_secs()
-            );
-        }
-        Ok(retry)
-    }
-
-    /// Log what changed in the stats subscriptions, and start a newly
-    /// covered market's chain again: its first frame is a new baseline.
-    fn apply_stats_changes(&mut self, changes: Vec<Change>) {
-        for change in changes {
-            match change {
-                Change::Covered { symbols, how } => {
-                    for market in &mut self.markets {
-                        if symbols.contains(&market.config.venue_symbol) {
-                            market.tracker.break_chain();
-                        }
-                    }
-                    eprintln!(
-                        "{VENUE} funding: marketStatsV2 covers {} ({how}); its funding is recorded from its next frame",
-                        symbols.join(", ")
-                    );
-                }
-                Change::Uncovered {
-                    symbols,
-                    state: _,
-                    reason,
-                    retry_in,
-                } => eprintln!(
-                    "{VENUE} funding: WARNING: funding of {} is not recorded, the book still is ({reason}); asking again in {}s",
-                    symbols.join(", "),
-                    retry_in.as_secs()
-                ),
-                Change::Noted(note) => eprintln!("{VENUE} funding: ignored {note}"),
-            }
-        }
-    }
-
-    fn handle_text(&mut self, text: &str, received_ns: i64) -> Result<()> {
-        // Only an accepted image or a valid trade keeps the socket's data
-        // alive: not an image dropped for stepping back, nor an empty
-        // `trades` array.
-        let accepted = match parse_frame(text)? {
-            WireFrame::Book(book) => {
-                let market = self.market_heard(&book.coin)?;
-                record_book(market, &book, received_ns)?
-            }
-            WireFrame::BadBook(book) => {
-                let market = self.market_heard(&book.coin)?;
-                record_unreadable_book(market, &book, received_ns)?
-            }
-            WireFrame::Trades(trades) => {
-                let market = self.market_heard(&trades.symbol)?;
-                record_trades(market, &trades, received_ns)?
-            }
-            // Funding and mark only: no data-silence reset, no live envelope.
-            WireFrame::Stats(text) => {
-                self.record_stats(text, received_ns);
-                false
-            }
-            WireFrame::StatsError(text) => {
-                let now = Instant::now();
-                let stats = self
-                    .stats
-                    .as_mut()
-                    .context("marketStatsV2 error before any subscribe")?;
-                let changes = stats.on_error(text, now);
-                self.apply_stats_changes(changes);
-                false
-            }
-            WireFrame::Ack(ack) if &*ack.subscription.channel == "marketStatsV2" => {
-                let now = Instant::now();
-                let stats = self
-                    .stats
-                    .as_mut()
-                    .context("subscriptionStatus before any subscribe")?;
-                let changes = stats.on_ack(&ack, now);
-                self.apply_stats_changes(changes);
-                false
-            }
-            WireFrame::Ack(ack) => {
-                self.subscriptions
-                    .as_mut()
-                    .context("subscriptionStatus before any subscribe")?
-                    .acknowledge(&ack)?;
-                false
-            }
-        };
-        if accepted {
-            self.last_data = Instant::now();
-        }
-        Ok(())
-    }
-
-    /// Publish an empty book for every market whose book has gone stale
-    /// (see [`book_freshness`]): never fatal, and no other market is
-    /// touched.
-    fn unseed_stale_books(&mut self) -> Result<()> {
-        let now = Instant::now();
-        let now_ns = now_timestamp_ns()?;
-        let mut unseeded = false;
-        for market in &mut self.markets {
-            if let Some(expiry) = market.freshness.due(now) {
-                unseed_stale_book(market, expiry, now_ns);
-                unseeded = true;
-            }
-        }
-        if unseeded {
-            self.flush_all()?;
-        }
-        Ok(())
-    }
-
-    /// The market a frame names, noted as heard from: the frame need not
-    /// be accepted.
-    fn market_heard(&mut self, venue_symbol: &str) -> Result<&mut MarketRuntime> {
-        let now = Instant::now();
-        let market = self.market_mut(venue_symbol)?;
-        if let Some(lasted) = market.data_watch.heard(now) {
-            eprintln!(
-                "{VENUE} {}: frames resumed after {}s",
-                market.config.venue_symbol,
-                lasted.as_secs()
-            );
-        }
-        Ok(market)
-    }
-
-    fn market_mut(&mut self, venue_symbol: &str) -> Result<&mut MarketRuntime> {
-        self.markets
-            .iter_mut()
-            .find(|market| market.config.venue_symbol == venue_symbol)
-            .with_context(|| {
-                format!("{VENUE} sent data for {venue_symbol:?}, which is not recorded")
-            })
-    }
-
-    /// Publish every market's envelope and queue its rows, every market
-    /// even after one fails; the first failure is returned.
-    fn flush_all(&mut self) -> Result<()> {
-        on_every(&mut self.markets, |market| {
-            market.live.flush();
-            let released = market.writer.release();
-            market.funding.release();
-            market.mark.release();
-            released
-        })
-    }
-
-    fn close_expired_writers(&mut self, now_ns: i64) -> Result<()> {
-        for market in &mut self.markets {
-            market.writer.close_expired(now_ns)?;
-            market.funding.close_expired(now_ns);
-            market.mark.close_expired(now_ns);
-        }
-        Ok(())
-    }
-
-    /// Reopen failed funding and mark writers whose back-off has passed,
-    /// and repeat the warning for markets still degraded. A new funding
-    /// writer breaks the market's chain, so its first row starts a new one;
-    /// a new mark writer forgets the last row, so the next entry writes one.
-    fn check_stream_writers(&mut self) -> Result<()> {
-        let now = Instant::now();
-        let wall_ns = now_timestamp_ns()?;
-        for market in &mut self.markets {
-            let funding = market.funding.check(now, wall_ns);
-            if funding.reopened {
-                market.tracker.break_chain();
-            }
-            let mark = market.mark.check(now, wall_ns);
-            if mark.reopened {
-                market.mark_tracker.forget();
-            }
-            for line in funding.log.into_iter().chain(mark.log) {
-                eprintln!("{line}");
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Run `step` on every item, going on after one fails, and return the
-/// first failure: one market's writer must not keep the others' rows from
-/// their files.
-fn on_every<T>(items: &mut [T], mut step: impl FnMut(&mut T) -> Result<()>) -> Result<()> {
-    let mut first_error = None;
-    for item in items {
-        if let Err(err) = step(item) {
-            first_error.get_or_insert(err);
-        }
-    }
-    first_error.map_or(Ok(()), Err)
-}
-
-/// Stats frames come about once a second and book images several times a
-/// second, so a fault that repeats is logged for its first ten occurrences
-/// and then every thousandth.
-fn worth_logging(count: u64) -> bool {
-    count <= 10 || count.is_multiple_of(1_000)
-}
+mod stats_values_tests;

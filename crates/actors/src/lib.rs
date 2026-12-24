@@ -202,6 +202,12 @@ pub enum OrderIntent {
         instrument: InstrumentId,
         side: Side,
     },
+    /// Cancel every cancellable order for this Actor on one side.
+    CancelAllForSide {
+        actor_id: ActorId,
+        instrument: InstrumentId,
+        side: Side,
+    },
     CancelOrder {
         actor_id: ActorId,
         instrument: InstrumentId,
@@ -255,6 +261,11 @@ pub struct ActorOrderEvent {
 }
 
 pub trait Actor {
+    /// Does a blocked limit submit imply the current quote on this side is stale?
+    fn cancel_side_on_blocked_submit(&self) -> bool {
+        false
+    }
+
     /// A conservative interval where a valid, single valuation in Normal
     /// mode produces no intents for this position and these resting orders.
     /// Only stateless Actors independent of the book in this interval opt in.
@@ -1347,6 +1358,35 @@ mod tests {
                 "{mode:?}"
             );
         }
+    }
+
+    #[test]
+    fn one_order_per_side_is_independent_of_ordering_and_respects_ack() {
+        let quoter = Quoter::with_price_change_mode(
+            sample_actor_params("Quoter:q1"),
+            0.5,
+            QuoterPriceChangeMode::CancelAndSubmit,
+        );
+        let mut bid = resting_order(Side::Buy, 99.50, 1000.0);
+        let ask = resting_order(Side::Sell, 100.02, 1000.0);
+        let evaluate = |orders| {
+            let mut context = ctx(0.0, StrategyMode::Normal, true, orders);
+            context.can_cancel_pending_submit = false;
+            quoter.on_signal_update(&context)
+        };
+        let expected = evaluate(vec![bid.clone(), ask.clone()]);
+        assert_eq!(expected.len(), 2);
+        assert!(matches!(
+            expected[0],
+            OrderIntent::Cancel {
+                side: Side::Buy,
+                ..
+            }
+        ));
+        assert_eq!(evaluate(vec![ask.clone(), bid.clone()]), expected);
+
+        bid.status = ActorOrderStatus::PendingSubmit;
+        assert!(evaluate(vec![ask, bid]).is_empty());
     }
 
     #[test]

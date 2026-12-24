@@ -1,298 +1,270 @@
-# Phoenix Perpetuals (PHOENIX) Market Data
+# Phoenix Eternal (`PHOENIX`)
 
-Live-only whole-book and taker-trade feed for Phoenix Perpetuals, a USDC-margined perpetuals exchange that matches on Solana, recorded from Phoenix's public WebSocket API (`wss://perp-api.phoenix.trade/v1/ws`).
+Phoenix Eternal is an on-chain perpetual futures exchange on Solana.
+`phoenix_recorder` records live from the public API's WebSocket, and
+`phoenix_backfill` backfills history from the flat `history/v1/` Parquet
+contract (`markets.json`, `corrections.json`, `manifests/daily/{YYYY-MM-DD}.json`,
+`manifests/book/{YYYY-MM-DD}.json`, `trades`, and `l2_book`). Both write the
+same segments, schema, and `market_definition` header.
 
-| | |
-| --- | --- |
-| **Products & IDs** | Crypto, equity and commodity perpetuals margined and quoted in USDC (`PHOENIX.<SYMBOL>USDCP`, e.g. `PHOENIX.SOLUSDCP`, `PHOENIX.BTCUSDCP`, `PHOENIX.ORCAUSDCP`, `PHOENIX.KBONKUSDCP`, `PHOENIX.SPCXUSDCP`, `PHOENIX.GOLDUSDCP`). Phoenix also lists FX perpetuals; the recorder refuses them |
-| **Book** | Whole-book `l2Book` images (`BookSnapshot`), sent only when the book changes: about every 0.5–0.6 s at the median on SOL, BTC and ETH, and up to about 50 s apart on a thin market. Limit orders and spline liquidity together, not truncated by the venue (up to about 200 levels a side on BTC); capped by the Engine at `max_book_depth_bps` (`caps_book_depth = true`) |
-| **Trades vs. book** | **Trades lead** (`trades_lead_the_book = true`): each `trades` print arrives before the first image that shows it, by 0.35–0.45 s at the median |
-| **Per-event updates** | **No** for the book (conflated whole images; no level deltas, so no `qty_before`/`qty_after`); **Yes** for trades (one print per taker order, priced at the VWAP of its fills) |
-| **Same-event correlation** | **Partial**: every image and trade carries the Solana `slot` and, in every frame seen so far, a `slotIndex` within it, a strict per-market order archived on each row (null on an image sent without one), and trades carry a per-market, gap-free `tradeSequenceNumber`. Nothing names the image that reflects a given trade |
-| **Venue time ⇒ distinct event** | **No**: `timestamp` is whole Unix seconds, so several images and trades share one value |
-| **Clock** | Replay and live envelopes run on `receivedTimestampNs` (recorder socket-read time); `timestampNs` holds the venue's whole seconds; `supports_venue_time`: **no** |
-| **Seeding & backfill** | Seeds on the first image (`feed_waits_for_a_snapshot = true`); replay seeds from the newest archived image within 15 minutes before the start; **live-only** (no backfill) |
-| **Simulation & trading** | Signals / market data only (`QueueModel::for_instrument` returns `None`; a simulation refuses with `this venue has no fill model`). `default_fee_bps`: 0.5 bps maker / 3.5 bps taker · No order entry |
-| **Units** | Base units, prices in USDC per base unit. Listed in `BASE_UNIT_VENUES`; no `instrument-metadata.json` entry is needed |
-| **Funding** | Separate `funding` stream: Phoenix's exact cumulative funding counter (integer quote lots per base lot) from `marketStatsV2`, one row per hourly step with its settlement mark, plus REST anchor rows that name the hour. Archive only, not published live |
-| **Mark price** | Separate `mark` stream: each market's `markPrice`, `markPriceSlot` and `oraclePrice` from `marketStatsV2`, with `midPrice` and `openInterest` beside them, a row each time the mark, its slot or the oracle changes (about one a second). Exact text as sent. Archive only, not published live |
-| **Config hot-reload** | No (restart `monte-recorder-<name>` after editing `instruments`) |
+## Instruments
+
+Every Phoenix Eternal market is a USD(C)-settled perpetual future named
+`PHOENIX.<BASE><QUOTE>P` (ASCII letters and digits only, uppercased), e.g.
+`SOL` → `PHOENIX.SOLUSDCP`, `BRK.B` → `PHOENIX.BRKBUSDCP`.
+
+Quantities are always in base units (`BASE_UNIT_VENUES`), including markets
+with multi-unit lots (`quantity_step >= 1`). The backfill resolves market
+definitions from `history/v1/markets.json` by lifecycle overlap with the
+requested window (or by explicit `asset_id` for relisted symbols); the
+recorder resolves them from `GET /v1/view/exchange` (`tickSize`,
+`baseLotsDecimals`, USDC with 6 quote-lot decimals), deriving the same
+`price_tick` and `quantity_step` the catalog publishes. Either way the
+definition is written into every segment's Avro `market_definition` header.
+
+## Book and Trades
+
+- **Book (`l2_book`):** Top-50 unified (FIFO + Spline) end-of-slot L2 book
+  images (`l2_book/{asset_id}/{YYYY-MM-DD}/l2_book-{asset_id}-{YYYY-MM-DD}-{HH}.parquet`).
+  When a window opens after midnight before the first image of the day,
+  `phoenix_backfill` seeds `last_book` from the previous day's latest image for
+  the same `asset_id` (and warns via `missing_opening_books` if none exists).
+  During covered quiet stretches, it carries forward the last book image
+  (including empty books) on UTC minute boundaries through the earlier of
+  `WRITE_END_NS` and the listing's verified close time so segment coverage and
+  `LevelArchive` seeding remain contiguous without extending past a delisted
+  market's lifetime.
+- **Trades (`trades`):** Per-fill taker sweeps
+  (`trades/{YYYY-MM-DD}/trades-{YYYY-MM-DD}.parquet`) with aggressor `side`,
+  `price`, `size`, `liquidity_source` (`fifo` or `spline`),
+  `trade_sequence_number`, and `is_liquidation`. Multi-level spline sweeps
+  report an average execution `price` that can fall between ticks.
+- **Causal Ordering & Clock:** Trades are ordered by
+  `(slot, slot_index, instruction_index, event_index)` and end-of-slot book
+  images sit at `(slot, u32::MAX, u32::MAX, u32::MAX)`, strictly after slot
+  `N`'s fills and before slot `N+1`'s fills. The backfill preserves the
+  whole-second block time in `timestampNs` and interpolates `receivedTimestampNs`.
+
+## Simulation Notes
+
+- **Replay clock.** `phoenix_backfill` builds a common Solana `SlotTimeline`
+  from the day's all-market `trades` file and places each slot in second `T`
+  proportionally between the last slot traded before `T` and the first traded
+  after `T`. Trades and the end-of-slot book image in the same slot share one
+  `receivedTimestampNs` across all markets and separate backfill runs, and
+  later slots always receive later timestamps. Treat sub-second timing as an
+  estimate.
+- **Fees.** `strategy_simulation` models venue fees through `fees_bps` (0.45 bps
+  maker and 3.15 bps taker in the Phoenix fixture). It omits
+  [Solana L1 fees](https://solana.com/docs/core/fees). Budget
+  `5,000 + priority_fee_lamports` lamports per coalesced place batch, cancel
+  batch, or IOC submission. Frequent requoting can make this a material cost.
+- **Passive fills.** In `history/v1/`, an end-of-slot L2 snapshot can cross
+  a resting Quoter order and trigger a simulated fill without a trade print.
+  Cross-check passive results against print-only fills or live tests.
+
+Replay seeds the opening book only from the same `asset_id`. Simulation
+reads the lot grid from segments in the requested interval and rejects
+intervals with conflicting market definitions. Split such runs at the
+relisting. Before publishing staged Phoenix backfills, the CLI checks
+each destination partition for overlapping segment windows.
+
+## Live Recorder
 
 ::: warning Watch out
-- **Thin markets go silent while their book is still.** Phoenix sends an image only when the book changes and sends nothing in between. ORCA went up to 49.4 s without one in a 90-minute recording on 18 December 2026 (37 gaps over 30 s, none over 60 s). The live runtime marks an off-chain feed stale after 30 s without an envelope, so a strategy on a thin Phoenix market sets `feed_overrides.<instrument>.max_feed_silence_seconds` (about `120`) in its runtime JSON; see [Silent feeds](../../architecture/feed-validity.md#silent-feeds).
-- **Whole images only.** Every book message replays as a `BookSnapshot`, never as level changes, so updates carry no `qty_before`/`qty_after`. `PassiveOFIImpulse` treats each image as a resync and scores no passive flow from it.
-- **Trade prices can sit off the tick grid.** The `trades` channel has no price field: price is `quoteLotsFilled / baseLotsFilled` in USDC per base unit, the VWAP of the order's fills, so a multi-fill order (or a fill against spline liquidity) can print between ticks. Book levels are always on the grid.
-- **An older image can briefly undo a trade.** Trades and books are separate channels. When the image just before a trade (in slot order) arrives after the trade, the Feed takes the trade off that image, then the image puts the traded size back until the next image, about 0.2–0.45 s later.
-- **A few prints are unexplained.** In the 90-minute recording, about a dozen of 572 trades (11 or 14, depending on the rule) printed away from the taker's touch in a way the images around them do not explain. They may be off-book fills such as liquidations; this is unconfirmed. See [Trades and book alignment](#trades-and-book-alignment).
-- **Crypto, equity and commodity markets; no FX.** The recorder records markets whose asset class is `crypto`, `equities` or `commodities`, and refuses any other, including FX markets, which Phoenix gives no asset class. Equity and commodity markets (SPCX, GOOGL, GOLD) were captured on 21 December 2026 through US hours, the US close and after hours: books, trades and stats keep the crypto shapes, and their images are those the after-hours execution band filters, like every image here (see Execution band). They go quiet outside US hours: GOLD went up to 50.4 s without an image after hours, under the 120 s book limit, and the recorder invalidates each quiet book separately. If all markets stop sending book and trade data, the recorder can still hit its global silence limit. No weekend or holiday has been captured.
-- **Funding is its own stream.** Hourly funding goes to `phoenix/funding/`, not into the book rows, and is not published live. A zero-funding hour writes no step row; the anchor fetched from 5 s after every hour (the markets 0.5 s apart) names it, usually within seconds, and the hour reads as a zero only when the socket's chain ran unbroken across it. Otherwise it is unknown, never a zero. See [Funding](#funding).
-- **So is the mark.** Mark, oracle, mid and open interest go to `phoenix/mark/`, not into the book rows, and are not published live. See [Mark price](#mark-price).
-- **Live-only:** a stopped recorder leaves a permanent gap that only an independent recording can fill.
+- Live `l2Book` and history `l2_book` differ: live is the unified book the
+  API serves every 500 ms (only when it changed), not a top-50 end-of-slot
+  image, and its `timestamp` is the API server's broadcast time in whole
+  seconds, not the slot time. The default `l2Book` subscription the recorder
+  uses also drops levels outside the market's execution price band, so deep
+  levels in history are absent live.
+- Live `trades` are one taker summary per matched order (size `baseAmount`,
+  average price `quoteAmount / baseAmount`), not per-fill rows, so
+  `liquiditySource`, `isLiquidation`, `instructionIndex`, and `eventIndex`
+  are null and `tradeId` is the `tradeSequenceNumber`.
 :::
 
-## How the Feed Works
+- **Subscriptions:** per market, `{"type": "subscribe", "subscription":
+  {"channel": "l2Book", "coin": "SOL"}}` and `{"channel": "trades",
+  "marketSymbol": "SOL"}`. Each `l2Book` frame is archived as a `Snapshot`
+  (with `slot` and `slotIndex`); each trade as a `Trade` with aggressor side
+  `bid` → `Buy`, `ask` → `Sell`, `sourceSequence = tradeSequenceNumber`, and
+  `timestampNs` the Solana block time (s → ns).
+- **Quiet markets:** because the server skips unchanged books, the recorder
+  re-archives a market's last book (empty books included) as a `Snapshot`
+  once 60 s pass without one, with `timestampNs = receivedTimestampNs`, so
+  replay reports no venue time for it.
+- **Gaps:** the feed has no sequence numbers. The recorder exits with an
+  error when the socket closes, errors, or is silent for 60 s (it pings every
+  20 s), when connecting or a subscribe send takes over 10 s, when a pending
+  `(symbol, channel)` subscription receives no acknowledgement or data within
+  30 s (acknowledged quiet markets are never timed out), when a
+  `subscriptionStatus` frame for a recorded market is anything but
+  `subscribed`, or when a hot reload changes a running market's `asset_id`,
+  `market_pubkey`, `price_tick`, or `quantity_step` (a relisting). It
+  finalizes open segments, as it does on SIGINT and SIGTERM, so the
+  supervisor's restart shows as a gap in segment names.
+- **Subscription cap:** the server allows 128 subscriptions per socket, and
+  each market takes two, so one recorder records at most 64 markets.
+- **Production entry** (`recorders[]`, hot-reloads added symbols; an entry
+  may pin `asset_id`, a `u32`):
 
-### Instruments
+  ```json
+  { "name": "phoenix", "binary": "phoenix_recorder", "instruments": [{ "symbol": "SOL" }] }
+  ```
 
-- **Native ID:** the market's symbol exactly as Phoenix spells it, case included: `{"symbol": "SOL"}`, `{"symbol": "kBONK"}`.
-- **Instrument ID:** `PHOENIX.<SYMBOL>USDCP`, the symbol uppercased and kept to ASCII letters and digits, defined in `crates/venues/src/phoenix.rs`. The rule has no exceptions, and a test runs every market Phoenix listed on 18 December 2026 (125) through it and finds no two sharing a name:
+- **Environment:** `MARKET_DATA_ROOT`, `MARKET_DATA_SEGMENT_SPOOL` (required),
+  `MARKET_DATA_RECORDED_INSTRUMENTS` (required), `PHOENIX_REST_URL` (or
+  its alias `PHOENIX_API_URL`, read when `PHOENIX_REST_URL` is unset; default
+  `https://perp-api.phoenix.trade`), `PHOENIX_WS_URL` (default
+  `wss://perp-api.phoenix.trade/v1/ws`), `SEGMENT_SECONDS` (900),
+  `AVRO_CODEC` (`zstandard`), `INITIAL_LOOKBACK_SECONDS` (5, drops older
+  trades), `RUN_SECONDS`, and `MARKET_DATA_NATS_URL` for the live stream
+  (`md.phoenix.solusdcp.>` for `PHOENIX.SOLUSDCP`).
 
-  | Phoenix symbol | Instrument ID |
-  | --- | --- |
-  | `SOL` | `PHOENIX.SOLUSDCP` |
-  | `BTC` | `PHOENIX.BTCUSDCP` |
-  | `ORCA` | `PHOENIX.ORCAUSDCP` |
-  | `kBONK` | `PHOENIX.KBONKUSDCP` (as Hyperliquid names `kPEPE` `KPEPEUSDCP`) |
-
-- **Validation:** at startup the recorder reads Phoenix's market list (`GET https://perp-api.phoenix.trade/v1/view/exchange/markets`). It refuses to start on an empty list, two symbols the naming rule would join, or a market whose asset class is not `crypto`, `equities` or `commodities`. A symbol Phoenix does not list (symbols are case-sensitive; the warning names the right spelling), or a market that is neither `active` nor `postOnly` (paused, closed or delisted), is left out with a warning, and the other markets are recorded; if none is left, the recorder stops. A `postOnly` market takes resting orders only, but its book is live, so it is recorded. A left-out market is picked up by a restart once it trades again. The list is read entry by entry: only the requested markets' entries are read in full, integers may be JSON numbers or decimal strings, a requested entry that cannot be read leaves that market out with the reason, and a symbol listed twice resolves to its `active` entry.
-- **Rate limits (HTTP 429):** the market list and the funding anchors share one REST API, and a 429 from either holds both, for as long as its `Retry-After` asks. At startup a 429 no longer ends the run: the recorder waits in the process and asks again, so its service's restart (`Restart=always`, `RestartSec=5` in the generated unit) cannot send the next request seconds later. The next successful list completes startup; any other failure still stops it, as before.
-  - `Retry-After` is read as whole seconds or as an HTTP date (IMF-fixdate, or the obsolete RFC 850 and asctime forms). `0`, a date already past, or anything under 1 s waits 1 s.
-  - A missing or unreadable header (`soon`, `-5`, `1.5`, a malformed date) waits 30 s at startup, doubling for each such 429 in a row up to 15 minutes; the funding poller waits its fixed 30 s.
-  - A delay over 15 minutes waits 15 minutes, on both paths, and the log line says the wait was capped and what the API asked: the next request then goes before the API's time, and another 429 holds again. The cap (10 minutes in the poller before) keeps one bad header from parking the recorder for hours.
-  - The hold survives a restart. Before waiting, the recorder saves the time it ends (Unix nanoseconds) to `$MARKET_DATA_ROOT/phoenix/.rest-hold`, beside the archive's `.writer.lock` (written to a temporary file and renamed; it is not an `.avro` segment, so the archive and its uploads never take it). A recorder started while it lasts, after a crash or a deploy, waits out what is left before its first request, and so does the funding poller when it starts. This holds for a hold the funding poller saved too: a restart inside it records no books or trades until it ends, at most 15 minutes, since the market list comes first. A saved time more than 15 minutes ahead (a clock moved back) waits 15 minutes. The file is removed once the list is fetched. A hold that cannot be saved or read is logged and still waited out in the process.
-- **Units:** a quote lot is `10^-6` USDC and a base lot is `10^-baseLotsDecimals` base units, so one tick of `tickSize` quote lots per base lot is a price step of `tickSize * 10^(baseLotsDecimals - 6)` USDC per base unit. Steps are computed in integers. `baseLotsDecimals` can be negative (`kBONK`, `kPEPE`, `kSHIB` and `PUMP` use `-2`), which makes the size step larger than one unit:
-
-  | Market | `tickSize` | `baseLotsDecimals` | Price step (USDC) | Size step |
-  | --- | ---: | ---: | --- | --- |
-  | SOL | 100 | 2 | 0.01 | 0.01 SOL |
-  | BTC | 100 | 4 | 1 | 0.0001 BTC |
-  | ETH | 100 | 3 | 0.1 | 0.001 ETH |
-  | ORCA | 10 | 1 | 0.0001 | 0.1 ORCA |
-  | kBONK | 100 | -2 | 0.000001 | 100 kBONK |
-
-- **Market definitions:** each segment header embeds `schema_version`, `instrument`, `venue_symbol`, `asset_id`, `market_pubkey`, `base`, `quote` (`USDC`), `tick_size_quote_lots`, `base_lots_decimals`, `price_tick` and `quantity_step` (decimal strings), and `asset_class` (absent where Phoenix gives none) under `market_definition`. A strategy's `size_steps` default to the recorded `quantity_step`. See [Market Definitions](../../architecture/market-definitions.md).
-
-### Book
-
-- **Subscription:** one `l2Book` subscribe per market on the recorder's one socket, `{"type":"subscribe","subscription":{"channel":"l2Book","coin":"SOL"}}`, with `bypassExecutionBand` unset. The server acks each subscribe with a `subscriptionStatus` frame.
-- **Whole images:** every `l2Book` message is the whole book, `{"channel":"l2Book","coin":"SOL","timestamp":1797567964,"slot":482871074,"slotIndex":280,"bids":[[55.71,19.0],...],"asks":[...]}`. A vanished level is simply absent (never a zero size), unchanged levels are repeated, and an unchanged book is never resent. In a 30-minute capture on 18 December 2026, no image was crossed, locked, unsorted or off the tick grid, and the first message after each of 5 reconnects was a whole image 177–620 ms after subscribing.
-- **Spline liquidity is in the levels:** Phoenix's spline market makers quote price regions rather than orders, and the venue folds them into its published levels. One SOL REST snapshot with `includeSplines=true` showed every spline region inside the same response's levels, so no separate spline feed is needed.
-- **Parsing:** prices (USDC per base unit) and sizes (base units) are JSON numbers printed with at most the market's decimals. The recorder reads each as its number text, converts it to whole ticks and lots in integers, and stores the correctly rounded `f64`. An image with an off-grid, zero, negative, unsorted, duplicate or unreadable level is archived and published as an empty book for that market alone, counted and logged, as a crossed image is: consumers unseed until the market's next image, and other markets are not affected.
-- **Ordering and validity:** an image whose `(slot, slotIndex)` steps back from the last one is dropped and counted (before it takes a publisher sequence, so no gap). A crossed image (`best_bid > best_ask`) is archived and published as an empty book, which unseeds the Feed until the next image; a locked one is kept.
-- **Stale books:** each market keeps three clocks apart, each stamped only after its frame is validated: the last accepted image (taken in order, with levels or published empty), the last valid trade, and the last frame naming the market. Only an accepted image freshens the book. A seeded book is unseeded, archived and published as an empty book for that market alone, when either limit passes:
-  - **no image:** no accepted image for `PHOENIX_BOOK_MAX_AGE_SECONDS` (default 120 s);
-  - **a trade with no image:** a valid trade, and no accepted image within `PHOENIX_BOOK_AFTER_TRADE_SECONDS` (default 10 s) after the first trade since the last image.
-
-  The defaults come from 28.4 hours of R7, the recorder on the US datacenter host (18 December 11:49 to 19 December about 16:00 UTC, gaps across its 10 restarts excluded; see [Verification](phoenix-verification.md)): the longest wait between two images was 49.5 s on ORCA (p99.9 47.5 s, none over 60 s; Phoenix appears to resend an unchanged book about every 50 s) and at most 10 s on SOL, BTC and ETH; the longest wait from a trade to the next image was 4.0 s (p99 under 1.7 s on every market). So 120 s is about 2.4 times ORCA's longest quiet spell, and 10 s 2.5 times the longest wait. Trades, empty `trades` arrays and images dropped for stepping back never freshen a book, and do not keep the socket's data-silence limit alive either. A trade still applies to whatever book the consumer holds; the limit only bounds how long a book no image confirms stays usable. The limits are checked once a second, each fires once per stale spell, and neither stops the recorder or touches another market. The next image with levels seeds the book again (logged, with how long it was unseeded); the exit report counts each market's unseeds and recoveries. The trade-off: a thin book that is genuinely unchanged for longer than its limit is unseeded until its next image, as a consumer with a 120 s silence limit would already treat it. At their defaults neither limit would have fired anywhere in that recording; neither has run live yet.
-- **Recorder-made empty books:** an empty book the recorder makes for a stale market, or before a run's first trade of a market (see [Gaps and Validity](#gaps-and-validity)), carries `slot` 0, a null `slotIndex` and its receive time as its venue time, so replay gives it no `venue_timestamp_ns`. An empty book from a crossed or bad image carries that image's slot and time.
-- **Images without a `slotIndex`:** Phoenix's SDK marks an image's `slotIndex` optional (Rise 0.21.2 `L2BookMessage.slot_index: Option<u32>`), though every image seen so far has one. An absent or `null` index is recorded as unknown (a null `slotIndex` in the row); `0` is a valid index, and an index that is present but not an unsigned integer that fits an Avro int is still an error. The order is decided once, as the image is read and before it is archived or published:
-  - an image of an older slot than the last one taken is dropped;
-  - an image of a newer slot is taken, with or without an index;
-  - in the last image's slot, two known indexes are compared: a lower one is dropped, an equal or higher one taken;
-  - in the last image's slot, when either index is missing, the order is unknown and the image is taken in the order it came (Phoenix sends a market's images in order on one socket, and dropping could lose the slot's newest image). The highest index known in the slot still drops a lower one later.
-
-  Replay replays the archived rows in the order they came and never re-sorts them by slot, so it applies the same rule: it sees exactly the images the live stream published. The exit report counts each market's images without an index and those taken in the order they came. Trades always carry a `slotIndex` (the SDK's `TradeEvent.slot_index` is required) and are ordered by their `tradeSequenceNumber`; a trade without one cannot be read and stops the recorder, as any unreadable trade does.
-- **Execution band:** the recorder never sets `bypassExecutionBand`, so its images are those the commodities after-hours execution band filters, and each events segment's header says so (`execution_band` = `filtered`). Every image's `bypassExecutionBand` is checked before its levels, whether or not they can be read: absent, `null` or `false` is permitted; `true` stops the recorder, since no bypass was asked for; any other value (a string, a number) stops it as a malformed flag. So a level that cannot be read (a three-element one, say) never hides a flag. With a permitted flag, such an image empties only its market's book until the next valid image.
-- **Depth:** images reach the whole resting book: up to 204 levels a side on BTC, from 99.8% below to 1,160% above mid (and 569 levels on GOLD, which is not recorded). `caps_book_depth` is `true`, so the Engine keeps only levels within `max_book_depth_bps` of mid (200 bps by default); see [How far a book reaches](../../architecture/venue-book-messages.md#how-far-a-book-reaches).
-- **`orderbook` is not used:** Phoenix also serves an `orderbook` channel that is not in its public docs. At a shared `(slot, slotIndex)` it carries exactly the same levels as `l2Book`, but each channel is sampled independently, so 69% of the image keys appear on only one of them. The recorder uses the documented `l2Book`; see the options table below.
-- **Live stream subjects:** publishes on `md.phoenix.<symbol>.default` (e.g. `md.phoenix.solusdcp.default`), one envelope per market per socket read, from the same payloads it archives.
-
-### Trades and book alignment
-
-- **Subscription:** one `trades` subscribe per market, `{"type":"subscribe","subscription":{"channel":"trades","symbol":"SOL"}}`. Phoenix's SDK has this channel, but its public docs do not list it.
-- **One print per taker order:** each `trades` element is one taker order, however many maker fills it took (`numFills`). Side is the taker's: `bid` → `Buy`, `ask` → `Sell` (archived as the aggressor side). Size is `baseLotsFilled` lots in base units; price is `quoteLotsFilled / baseLotsFilled`, converted exactly to USDC per base unit, so price × size equals the venue's quote amount (within one `f64` rounding). The trade ID is `tradeSequenceNumber`.
-- **Archived extras:** each trade row keeps `tradeSequenceNumber`, `numFills`, `taker` (the taker's Solana address), `baseLots`, `quoteLots`, `feeInQuoteLots`, and the builder fee fields (`builderAuthority`, `builderFeeInQuoteLots`, `builderTradeEventIndex`) when Phoenix sends one. The per-maker `fills` channel is not recorded.
-- **Sequence check:** `tradeSequenceNumber` is per market and gap-free, and it continued across 5 reconnects with no gap. A trade whose number does not follow the last one on the connection stops the recorder, and so does a trade that cannot be read: Phoenix does not resend trades, so one is never dropped silently. Numbers missed across a restart are data lost while it was down and show in the segment names.
-- **Trades lead the book:** in the 30-minute capture, all 210 trades arrived before the first image at or past their `(slot, slotIndex)`, 324–455 ms earlier at the median. Replayed from the 90-minute recording, the image before each of its 572 trades was older than the trade, so the Feed never takes a trade off an image that already shows it, and the first image at or past the trade followed 0.35–0.45 s later at the median (2.5 s at most). The Engine therefore applies each trade to the book at once; see [Adjusting Books for Trades](../../concepts/market-data.md#adjusting-books-for-trades).
-- **Delayed images, the policy:** an image is Phoenix's whole book as of its `(slot, slotIndex)`. The recorder drops an image only when it is older than the last image it took, never for being older than a trade, so images and trades keep the order they were received in. The Engine takes each trade off the book it holds when the trade arrives; an image received after the trade but older than it then replaces the whole book, putting the traded size back until an image at or past the trade's slot arrives. Nothing re-applies the trade, and no print is moved, re-sided or dropped. The live stream and replay apply this the same way, event by event (`eth_older_images_after_a_trade_restore_the_book_live_and_in_replay`).
-- **Delayed images, the impact:** in the 90-minute recording, an older image undid 110 of the 572 trades: for 104 the image just before the trade in slot order came after it, and for 6 an older image came in the same socket read. The trade showed for 0–407 ms first (55 ms median on BTC, 60 ms on SOL) and the undo lasted about half a second at the median (512–630 ms per market), 1.96 s at most. That is 59 s of the 4 × 90 minutes (0.27%), and 70 of 21,582 one-second clock samples (0.32%; BTC 0.72%, SOL 0.33%, ETH 0.24%, ORCA 0). In the checked-in ETH recording, 3 of 10 trades: after 1565155 (a sell at 1,551.3) the sampled bid is 1,550.9 × 42.065, until an image of slot 483281368, older than the trade, arrives 117.598 ms later and shows 1,551.3 × 7.386 again (the next image at or past the trade's slot comes 720 ms after that); after 1565157 an older image arrives 188.935 ms later; and 1565158 shares its socket read with an older image. 6 of the golden CSV's 516 rows fall inside these undos; none of the SOL and BTC recording's 8 trades is undone. The trade adjustment is unchanged. The `(slot, slotIndex)` that shows an image is older than a trade is archived on every row but reaches neither the live envelope's updates nor replay's, so the Engine sees only receive order; keeping a trade through an older image would need the recorder to drop or mark such images, or the key carried to the Feed.
-- **Trade side against the book:** a trade is explained when it is at or through the taker's touch of the image just before it in slot order (a buy at or above that ask, a sell at or below that bid), or between that touch and the same touch of the image just after it. In the 90-minute recording, 523 of the 572 trades (91%) are at or through the touch and 35 between, where the book moved between Phoenix's throttled images. 14 are not explained (11 on BTC, 2 on SOL, 1 on ORCA; an earlier count with a rule that was not kept gave 11). Some print inside the spread, and some BTC buys print several ticks (7 and 9) below a bid that is the same before and after. They may be off-book fills such as liquidations; this is unconfirmed. In the checked-in recordings, 2 of ETH's 10 trades are not explained, 1565156 (a buy at 1,549.7 under the 1,551.3 bid of the image before it) and 1565159 (a buy at 1,549.53, under the asks of the images before and after it), and every SOL and BTC trade is. Each is kept as Phoenix sent it, side and price, and stays identifiable by this rule (`prints_the_images_do_not_explain_are_flagged_and_kept_as_sent`). A flipped side field would put most trades on the wrong touch, which the data does not show.
-- **Check a recording:** `cargo run --release -p monte-market-data --example phoenix_trade_alignment -- <market_data_root>` prints these counts per market, the unexplained prints with both images' touches, and each market's undo time. Rows the recorder made itself (`slot` 0) and images without a `slotIndex` are left out of slot order.
-- **Simulation:** `QueueModel::for_instrument` returns `None` for `PHOENIX` (not yet measured, and there is no order-entry adapter), so a simulation refuses to start. `default_fee_bps` returns 0.5 bps maker / 3.5 bps taker from Phoenix's fees page and market list (18 December 2026). Phoenix's FX perpetuals pay a tenth of that, and fills against spline liquidity pay no exchange fee.
-
-### Clock and latency
-
-- **Replay clock:** `receivedTimestampNs` (recorder socket-read time). All frames from one socket read share it, so a trade and an image from one read replay in one packet.
-- **Venue time:** `l2Book` and `trades` carry `timestamp` in whole Unix seconds, coarser than the book's cadence, and the Solana slot (about 216 ms) orders events but is not a time. Archived rows store `timestampNs = timestamp × 10^9`; replay exposes it as whole-second `venue_timestamp_ns`, while the live stream leaves `venue_timestamp_ns` as `None`. `supports_venue_time` is `false`. See [Clock field per venue](../../reference/market-data-spec/README.md#clock-field-per-venue).
-- **Receive minus venue time:** in the 90-minute recording, measured from one host not located near Phoenix, about 1.6 s at the median and under 3 s at p99 for every market, up to 1 s of which is the whole-second truncation. A 30-minute capture earlier the same day measured 0.65–0.85 s for books, so measure on the recording host before relying on it. One stall paused all four markets together for about 20 s (receive minus venue time up to 28.6 s), then caught up in order.
-- **On a host near Phoenix:** a recorder in a US datacenter measured receive minus venue time at 836 ms median and 971 ms p99 across all four markets (15 minutes, 12:15–12:30 UTC on 18 December 2026). That figure mostly reflects the whole-second `timestamp`, not the network. Receive times cluster at two fixed points about 500 ms apart within each wall-clock second, and those points moved between runs, so Phoenix appears to push on a fixed half-second schedule. The fastest messages bound the true venue-to-recorder delay at about 0.1–0.3 s. Whole-second venue time allows nothing finer.
-- **Live stream:** on the same host, socket read to NATS publish took 0.65 ms median and 1.4 ms p99, and a subscriber on that host received envelopes 0.4 ms median after publish. The live stream equalled replay of the archived segment: 3,675 packets, 0 mismatches, contiguous `publisher_sequence`.
-
-::: details Book data options (measured 18 December 2026)
-
-Measured over a 30-minute capture of SOL, BTC, ETH and ORCA (04:26–04:56 UTC) on one socket.
-
-| Option | Used? | Content | Cadence | Notes |
-| --- | --- | --- | --- | --- |
-| **WS `l2Book`** | **Yes** | Whole book image, whole-second `timestamp`, `slot`, `slotIndex` | When the book changes; median gap 513–581 ms on SOL, BTC and ETH, 3.4 s on ORCA | Documented. 7,543 images in 30 minutes |
-| **WS `orderbook`** | No | Same levels as `l2Book` at a shared `(slot, slotIndex)` (3,556 of 3,556), plus a float `mid`; no timestamp | Sampled independently of `l2Book` | Not in Phoenix's public docs. Merging both would give about 1.5x as many images, and `orderbook` arrived first by 16 ms at the median when both carried a key |
-| **REST `GET /v1/view/orderbook/{symbol}`** | No | Same levels as the WS image at the nearest slot (7 of 8 comparisons; the 8th changed in between) | Per request | No `slotIndex`. `includeSplines=true` (camelCase) adds the spline regions |
-| **WS `trades`** | **Yes** | One taker order: exact lots, side, `tradeSequenceNumber`, slot | Per order | Not in Phoenix's public docs |
-| **WS `fills`** | No | One row per maker fill: transaction signature, `instructionType`, signed float-formatted sizes | Same batch as `trades` | Documented. Adds provenance only; total volume matched `trades` on all 4 markets |
-:::
-
-::: details Replay measurements
-
-We replayed five minutes (08:50–08:55 UTC on 18 December 2026) of SOL and BTC from the 90-minute recording with a one-second `ClockSampler`, sampling midpoint, microprice excluding own orders, top-of-book imbalance, price for notional (10,000, 25 bps), passive OFI, trade flow imbalance and an event-weighted EMA of trade price. Release build with `MONTE_PROFILE=1`, three runs each.
-
-| Market | Packets | Wall time | RSS | Replay load | Avro read | Packet normalization | Feed snapshot apply (avg) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| SOL | 362 (355 images, 7 trades) | 0.01 s | 17 MB | 7.4 ms | 5.8 ms | 0.9 ms | 4.7 µs |
-| BTC | 552 (539 images, 14 trades) | 0.01–0.02 s | 24 MB | 11.9 ms | 10.2 ms | 1.9 ms | 7.0 µs |
-
-Avro decoding of 250–400 levels per image is most of the cost. Callgrind on a release build with debug symbols counted 42.1 million instructions for SOL and 71.7 million for BTC; see [Profiling](./phoenix-verification.md#profiling).
-:::
-
-## Gaps and Validity
-
-- **Seeding:** `feed_waits_for_a_snapshot` is `true`. A live consumer seeds on the next image, which on a thin market can be up to about 50 s away. Replay starts from the newest archived snapshot within 15 minutes before the start, so the book is whole from the first packet; past that lookback, or when a hole between segments lies between that snapshot and the start, it starts unseeded (invalid) until the next image, never stale. An empty book (stale, crossed or bad) is a snapshot too, so a replay starting while a market is unseeded starts unseeded.
-- **Stale books:** a market's book unseeds on its own limits while the socket and the other markets go on; see "Stale books" under [Book](#book).
-- **Recorder outages:** each recording's segments are named for the span they cover (a run's last segment stops where the recorder stopped reading the socket, see "End of a run" under [Output](#output)), and rotation starts each segment where the last one stopped, so a hole between one segment's stop and the next one's start is time the recorder was down, or a whole segment window in which the market recorded nothing (a writer opens a file only for a row). In R7's 28.4 hours, 10 restarts left holes of 0.08–6.8 s, and every market's first row after each was an image 0.06–0.09 s into the new segment, with no trade before it; no market went a whole 15-minute window without a row.
-  - **Replay** unseeds the book where the earlier segment stops, with an empty snapshot, so depth from before the hole is never current inside it or after it, and seeds only from a snapshot no hole separates from the start. Both are decided from the file names alone, so a fresh replay, a continuous one and each of its chunks agree, and recordings made before this rule replay under it too. The newest segment (or one still being written) ends nothing. This is Phoenix's replay only: other venues read across holes as before.
-  - A market silent for a whole segment window is unseeded at that hole too. With its age limit on, the stale-book rule had already unseeded it live, so replay differs only by one more empty book; with the limit off (`0`), replay unseeds where live keeps the book.
-  - **Live:** a consumer goes stale during an outage longer than its silence limit, and after a restart the runtime keeps its book until the new session's first image (see [Feed Validity](../../architecture/feed-validity.md#gapped)). When a run's first event for a market is a trade, the recorder puts an empty book before it, in the same envelope and under the same publisher sequence, so that trade never meets depth from before the restart, live as in replay. A market whose first event is an image needs none.
-- **Startup:** before connecting, the recorder reads the market list; a 429 there is waited out in the process, never a reason to stop (see "Rate limits" under [Instruments](#instruments)). Connecting must finish within 15 s, and then, separately, every subscribe must be acked within 15 s; an unacked, refused or duplicate book or trades ack stops the recorder. The `marketStatsV2` subscription only feeds funding and the mark, and its ack is read market by market: a market it does not cover has no funding or mark recorded and is asked for again, and the book goes on (see "Coverage per market" under [Funding](#funding)).
-- **Liveness:** Phoenix sends a WebSocket ping about every 30 s, even while no market changes. The recorder exits, finalizing its open segments, when the socket sends no frame at all for 60 s, when it sends no accepted image or valid trade for `PHOENIX_DATA_SILENCE_SECONDS` (default 120) although pings (or only empty `trades` arrays and images dropped for stepping back) arrive, on a Close, read error or end of stream (Phoenix answers a Close with a TCP reset), on an `error` frame (except one refusing the `marketStatsV2` subscription), and on any channel it did not subscribe. systemd then restarts it.
-- **One socket for every market:** a failure restarts all markets together, and the data-silence limit covers the busiest market on the socket, so it cannot catch one market going quiet while others still send. For that, each market's book unseeds on its own limits (above), and the recorder warns when one market has sent no frame at all for 10 minutes (once per silence, counted, and noted when it ends); it never stops for either. A venue-wide archive lock on `<root>/phoenix` prevents a second writer, and deployment refuses a second `phoenix_recorder` unit.
-- **Feed validity** (unseeded, stale, crossed, gapped) follows [Feed Validity](../../architecture/feed-validity.md). The 30 s off-chain silence limit applies unless a strategy raises it for a thin market (see the warning above). That limit counts every envelope, trades included, and the book timestamp a `BookEvent` carries is only reported, so neither notices a book no image has confirmed while trades flow: the recorder's stale-book limits are what make such depth unavailable, through the empty-book unseed the runtime already applies live and in replay. An unseeded feed holds the strategy but leaves resting orders alone.
-
-## Funding
-
-Phoenix settles funding hourly. What a position pays for an hour is the step in the market's on-chain cumulative funding counter, an integer in quote lots per base lot (a long pays when the step is positive). The recorder archives that counter exactly, in the same process as the book, to a second stream:
-
-```text
-MARKET_DATA_ROOT/phoenix/funding/<SYMBOL>USDCP/YYYY/MM/DD/<segment_start_ns>_<segment_end_ns>.avro
+```sh
+MARKET_DATA_ROOT=/data/market_data/fal \
+MARKET_DATA_SEGMENT_SPOOL=none \
+MARKET_DATA_RECORDED_INSTRUMENTS=/path/to/phoenix_instruments.json \
+RUN_SECONDS=60 \
+cargo run -p monte-market-data-recorder --bin phoenix_recorder
 ```
 
-- **Source:** the `marketStatsV2` channel on the recorder's one socket (about one frame a second per market). Its `cumulativeFundingQuoteLotsPerBaseLot` is parsed from decimal-integer text, never through a float. Stats frames create no live envelopes, take no publisher sequence and do not count as book data for `PHOENIX_DATA_SILENCE_SECONDS`. A market's stats entry whose frame `(slot, slotIndex)` is behind the newest one is skipped and counted, so an out-of-order frame cannot write a step back and forth. One at the newest one's `(slot, slotIndex)` writes nothing: an exact copy is counted as a duplicate, and one with a different counter is counted and logged as a conflict and breaks the market's chain, so neither writes a false step.
-- **Stats frames without a `slot` or `slotIndex`:** Phoenix's SDK marks both optional (Rise 0.21.2 `MarketStatsV2Update.slot` and `slot_index`), though every frame seen so far has both. Either may be absent or `null`, and is then null in the funding rows the frame writes; `0` is a valid index, and one that is present but not an unsigned integer still makes the frame unreadable. The rule follows the one for book images: with both keys known, frames are ordered, copied or conflicting as above; with both slots known, an older slot is skipped and in the same slot a missing index leaves the order unknown; a frame without a slot cannot be ordered. A frame whose order is unknown is taken in the order it came (Phoenix sends a market's frames in order on one socket): it is never skipped as stepping back, never a duplicate (so it keeps the chain's 30 s clock running) and never a conflict, and a counter change on it is a step. The newest known key stays the reference for the next keyed frame, and a keyless frame between a keyed one and its copy leaves that copy a duplicate. A keyless frame itself cannot be told from a copy: if two subscriptions ever covered one market while its frames came without keys, a lagging copy could write a step back and forth (the copies of keyed frames are still ignored or skipped, as under "Coverage per market"). The exit report counts frames without a slot, without an index, and those taken in the order they came, and the first ones are logged.
-- **Coverage per market:** a market's funding is recorded only while its `marketStatsV2` subscription covers it, from the moment an ack names it (in time or late) or its entries arrive.
-  - A market is uncovered when the ack names other markets but not it, when Phoenix refuses it (an `error` frame echoing the subscribe, or a status other than `subscribed`; a refusal applies only to the markets it names), or when its subscribe is not acked within 15 s. Nothing is written for an uncovered market, its `IntervalAnchor` rows included (they are still fetched), so none of its hours reads as covered. It is warned about at once and every 5 minutes while it stays uncovered, and the exit report lists it with how long it was uncovered and how many retries it took.
-  - Uncovered markets are asked for again on the same socket, in one subscribe naming only them, after 30 s, then 60 s, doubling to 15 minutes. One request is outstanding at a time, and a retry not acked within 15 s times out like the first subscribe. A second subscribe on an open socket is acked like the first; naming an already covered market again would make Phoenix send its entries twice, so a retry never does. A late ack for an earlier request still covers its markets; if a retry for the same market is acked too, Phoenix sends that market's entries twice, and the copies are ignored as duplicates or skipped as out of order, so no row is written twice.
-  - A market that becomes covered starts a new chain: its first frame writes a seed whose `chainContinues` is false and no step, so nothing before it reads as a payment.
-  - **Silent markets.** A covered market with no stats entry for `PHOENIX_STATS_SILENCE_SECONDS` (120 s, about 100 times the normal gap: in a 120 s live capture on 20 Dec 2026 of one subscription for 30 markets beside ORCA's own one-market subscription, every frame carried an entry for each of its markets, 120 entries per market on the shared stream and 117 on ORCA's, subscribed 2 s later, and no market's entries were more than 1.23 s apart on either stream, thin markets included) is silent: it is uncovered like the others (no rows, anchors included, the warning at once and every 5 minutes) and asked for again after the same back-off, but always in a subscribe naming it alone, never with other uncovered markets. Phoenix keeps each subscribe as its own stream and tags every stats frame with its subscribe's markets (`symbols`). An unsubscribe stops a stream only when it names exactly that stream's markets, so one market cannot be taken off a shared stream (live probe, 20 Dec 2026). So, once the market's own subscribe is sent, its entries are taken only from frames tagged with it alone. Its entries under any other tag, such as the shared stream if it resumes, are ignored for funding and counted, so they cannot arrive twice or keep the market from counting as silent; they still write the market's mark (see [Mark price](#mark-price)). Until that subscribe is sent, an entry from its old stream covers it again and no retry goes out. An ack of its own subscribe is not enough: it stays uncovered, anchors included, until its first entry, and its uncovered time is counted from its last entry before the silence. A frame without a tag is taken, and counted once the market has its own stream: Phoenix has always tagged them, and dropping them would lose the market's funding without anyone seeing it.
-  - A stream no market takes entries from any more is unsubscribed, with exactly its markets, just before the subscribe that moves the last market off it. That covers a market's own stream when the market goes silent again, since two streams with one tag could not be told apart. It covers the shared stream only once every market on it has moved off. Phoenix acks every unsubscribe as `unsubscribed`, even one that stops nothing, so the ack is noted and never read as a refusal, and nothing waits for it.
-  - If the whole stats stream goes quiet while the books go on, every market is silent and each is asked for alone in turn. Since an ack of a silent market's retry does not cover it, if no market's entries come back within 15 minutes of the silence, the run ends and the restart subscribes on a new socket, even when every retry was acked. The book and trades subscriptions are never touched. The exit report gives each silent market's silences, retries, recoveries (and how far into the run the last one came), the entries ignored from another stream, and the untagged ones taken.
-  - If no market at all has been covered for 15 minutes after the first answer or timeout, the recorder ends the run so that its service restarts it and subscribes on a new socket (the book loses a few seconds). While any market is covered, the others are only retried and warned about.
-- **Rows** (`rowKind`):
-  - `SegmentSeed`: first row of every segment, carrying the counter as the segment began (the frame before it; at startup, the first frame's own), so a segment with no step still says "no step" rather than "no data". A seed is also written when a market's chain breaks, on an unreadable frame or a frame more than 30 s after the market's last, with that frame's own counter and no step row, so a change across the break reads as a gap rather than as one hour. `chainContinues` tells the two seeds apart: true on a seed written at a rotation while the chain runs on, false on the first frame after a connect or a break. A market with no stats entry for 120 s is silent: it is uncovered and asked for again on its own (see "Coverage per market" below).
-  - `CumulativeStep`: written when the counter changes within one connection, with `previousCumulative`, `stepQuoteLotsPerBaseLot` and the settlement mark: the `markPrice` of the last stats frame before the step (`settlementMarkPrice` text and exact `settlementMarkPriceTicks`). The mark is null when that frame arrived more than 5 s before the step or is off the tick. The first frame after a reconnect writes no step.
-  - `IntervalAnchor`: from `GET /v1/view/exchange/market/{symbol}` (`statsSnapshot`), whose `fundingStartIntervalTimestamp` names the hour. Fetched once the subscriptions are acked (each market 1 s after the one before), from 5 s after every UTC hour, every 15 minutes, and every 10 s after a step until the interval start moves off the one last read, or after an hour until it reaches that hour (giving up after 10 minutes of chasing, not counting a 429's hold). Requests go one at a time, each starting at least `PHOENIX_ANCHOR_REQUEST_GAP_MS` (500 ms) after the one before, of any market, so fetches that fall due together go out in turn, the one due longest first: the boundary fetch of every market (30 markets run from 5 s to about 20 s past the hour, 60 to about 35 s), the chases of steps seen in the same second, and the requests a 429's hold kept waiting. The host may share its outbound address with other services, so the recorder stays well under Phoenix's limit rather than at it. The window that lets an hour name a payment is on the payment's receive time, not the anchor's, so a later anchor moves no payment out of its hour; it only confirms a zero hour seconds later. A 429 holds every anchor request for its `Retry-After`, as under "Rate limits" in [Instruments](#instruments), saves the hold for a restart, and a hold saved before the poller starts (by a startup 429 or an earlier run) holds its first request. 429s and failures are counted and logged sparingly (a capped wait always), never fatal. The boundaries are UTC hours: Phoenix's `fundingIntervalSeconds` is 3,600 on every market. An anchor whose view says otherwise (or nothing) is counted, warned about once per market, and recorded with the interval it gave. The requests run on the feed's thread, as the Binance and Based recorders' REST calls do: one takes about a millisecond, a few times an hour.
-  - `Projection`: reserved, not written.
-- **Reading it:** payments and hours come from different rows.
-  - **Payments come only from socket rows:** `CumulativeStep` rows, and `SegmentSeed` rows written from a stats frame (`chainContinues` set; in files from before that field, `slot` above 0, since a seed written from an anchor has `slot` 0 and no `chainContinues`, and a socket seed's `slot` may be null). In receive order, two consecutive socket rows are joined when the later one is a `CumulativeStep` whose `previousCumulative` is the earlier one's counter, or a `SegmentSeed` whose `chainContinues` is true and whose counter is the earlier one's. A joined `CumulativeStep` is an observed payment, with its settlement mark.
-  - **Gaps keep their total.** Any other pair of consecutive socket rows spans a gap: a restart, an unreadable frame, a stats stall of over 30 s, or a file written before `chainContinues` existed. The counter change across it, zero or not, is the gap's total. It is never given to one hour, and every hour that may have settled inside it is unknown, including hours no anchor named because the recorder was down.
-  - **Anchors only name the hour.** An `IntervalAnchor`, or a seed written from one (`slot` 0), never makes a payment: REST can lag or lead the socket by seconds around a step, so its counter can be the old one after the step or the new one before it. An observed payment's hour is the `fundingStartIntervalTimestamp` of the first anchor that shows the payment's new counter, with an interval start no earlier than the latest one an anchor before the payment showed with its old counter, and that is an hour the payment can belong to: hour H names only a payment received from 60 s before H (a receive clock a little behind Phoenix's) to the end of H. That anchor usually follows the step; when REST led the socket, it comes before. So a counter that returns to a value it had (100, 107, 100) is never named by an earlier hour's anchor that showed that value.
-  - **A payment no anchor names is unnamed.** It is reported as unnamed and no hour takes it, even when REST missed its hour entirely (down for the hour, or behind). The hour it was received in, and the next one when it came in the last 60 s before it, is unknown, whether an anchor named that hour or not: that hour may hold the payment, so it is neither a zero nor observed with a known total.
-  - **Every hour an anchor names is observed, a confirmed zero or unknown.** Observed: it took one or more observed payments. Confirmed zero: it took none, and joined socket rows run from before its start to at least 60 s after both its start and the first anchor naming it (in practice the next segment's seed, so a zero is known about 15 minutes after the hour). Unknown: anything else, including an hour inside a gap, an hour holding an unnamed payment, and an hour the anchors name while no socket rows surround it. An hour is never a zero only because no payment took it. An interval named by an anchor whose `fundingIntervalSeconds` is not 3,600 is unsupported, since the recorder's schedule and this rule are hourly.
-  - **Older files:** rows written before `chainContinues` existed read it as null. Their exact steps are still observed, but none of their hours can be a confirmed zero.
-  - A step row's own `fundingStartIntervalTimestamp` is null, since whether REST had moved by its frame is a race; a seed's is the last anchor's, for information only.
-  - The hour's rate is `step / (settlementMarkPriceTicks × tickSize)` per hour, and USDC per coin is `step × 10^baseLotsDecimals / 10^quoteLotDecimals`.
-- **Checked:** on the 11:00 and 12:00 UTC boundaries of 18 December 2026, every recorded step for SOL, BTC, ETH and ORCA equalled Phoenix's settled `fundingAmountPerUnit` (`/v1/funding/overview`), the settlement mark equalled its `markPrice`, and `step / mark` rounded to 10^-6 percent equalled `/v1/funding/{symbol}/rates`. Every later hour checked, and what else has been verified live, by fixture or by test only, is listed in [Phoenix verification](phoenix-verification.md).
-- **Durability:** the writer thread flushes each funding row to the file as it appends it, but forced shutdown can lose queued rows, especially during a storage stall.
-- **Writer failures:** a funding writer that fails (a write, flush or rotation error) stops that market's funding only. The book's writers, and every other market's funding, go on and close normally.
-  - The market is degraded: its funding rows are dropped, a warning is repeated every 5 minutes, and the exit report lists the UTC spans in which its funding was not recorded.
-  - A new writer is opened after 30 s, then 60 s, doubling to 15 minutes while it keeps failing. Its first file starts when it opens, as after a restart, so it never overlaps the failed writer's file, which is finalized at its last readable row when the new writer opens (or by the next start, if the run ends first).
-  - The market's chain is broken when the new writer opens, so its first socket row is a seed whose `chainContinues` is false: the span with no rows reads as a gap, and its hours as unknown.
-  - The market stays degraded until the new writer has written a row. The logged spans start when the failure was noticed, which can be up to a second after rows stopped reaching the file; the rows themselves mark the gap exactly.
-  - A failure in the run's last release or close is final: it is logged as such, no new writer is tried, and the exit report lists the market as still degraded at exit.
-- **Coverage:** funding segments sit beside the book's under `phoenix/` and count toward the venue's coverage in the market-data catalog, as Aftermath's funding segments do; replay reads only the book stream.
-- **Schema:** [phoenix_funding.avsc](../../../crates/market_data/schemas/phoenix_funding.avsc) (`trade.phoenix.funding.v1`). `slot` and `slotIndex` are `["null","long"]` and `["null","int"]` (default null), null on a socket row whose frame did not send one; files recorded before they became nullable hold a plain `long` and `int`, carry their own schema and read unchanged.
+## Funding and mark prices
 
-## Mark price
+Use the optional `phoenix_stats_recorder` alongside `phoenix_recorder` to
+study the cost of holding a position and the price the venue uses to value
+it. It subscribes to `marketStatsV2` on a separate connection. Its data goes
+to the archive only. The event schema, live book and trade feed, replay
+clock and simulation behavior stay the same.
 
-The recorder archives each market's mark price, with the oracle price, mid price and open interest beside it, from the same `marketStatsV2` entries as funding, to a third stream:
+Set `MARKET_DATA_RECORDED_INSTRUMENTS` to the [instruments file](#recorded-instruments-file).
+Use the same `MARKET_DATA_ROOT` and `MARKET_DATA_SEGMENT_SPOOL` as for events.
+Run the two processes under separate supervision. Statistics read the list at
+startup. Restart the statistics process after changing the list or a listing.
+The category locks allow one writer per stream. Stop both before running
+backfill, which takes the venue lock and only writes events.
 
-```text
-MARKET_DATA_ROOT/phoenix/mark/<SYMBOL>USDCP/YYYY/MM/DD/<segment_start_ns>_<segment_end_ns>.avro
+```sh
+cargo run --release -p monte-market-data-recorder --bin phoenix_stats_recorder
 ```
 
-- **Fields:** `markPrice` is the price Phoenix marks positions at (and settles funding against), `markPriceSlot` the Solana slot it was computed at, and `oraclePrice` the index the mark is anchored to, all in USDC per base unit. `midPrice` is the book's midpoint in USDC per base unit; Phoenix omits it when the book has no midpoint (Rise 0.21.2 `MarketStatsUpdate.mid_price: Option<f64>`). `openInterest` is the market's open interest in base units (SOL read 185,079.41 on 21 December 2026). Each row also carries the frame's `slot` and `slotIndex`, the entry's `timestamp` (whole seconds, as `venueTimestampNs`), the receive time, and the mark in whole ticks (`markPriceTicks`, null when off the tick).
-- **Exact text:** every price and the open interest is the JSON text Phoenix sent, never read through a float. Phoenix computes them as floats, so a value can carry float noise, which is kept: SOL's `midPrice` read `58.105000000000004` and GOOGL's `293.04999999999995` on 21 December 2026.
-- **When a row is written:**
-  - when the entry's `markPrice`, `markPriceSlot` or `oraclePrice` differs from the last row the market wrote in this run;
-  - for the market's first entry in each segment, so every file opens with the price;
-  - for the first entry after the market's mark writer is replaced (see "Writer failures" below), so the rows the failed writer dropped do not hold the price back from the new one's files.
-  - `midPrice` and `openInterest` are carried on the row as that entry sent them: a change in them alone writes nothing, since the mid moves with every book image and the book stream has it. Every change of `openInterest` in the captures below still landed on a row, because `markPriceSlot` moves in most frames.
-  - An entry without a `markPrice` writes nothing. One whose frame `(slot, slotIndex)` is behind the newest one the market has taken, or at it, writes nothing, by the order rule under "Stats frames without a `slot` or `slotIndex`" in [Funding](#funding), so a lagging copy cannot write an older price after a newer one. The exit report counts both, and entries whose mark could not be read (logged sparingly).
-- **Independent of funding:** an entry's mark is read before its funding counter and apart from it. An entry without a counter, or whose funding cannot be read, still writes its mark; a mark that cannot be read leaves funding alone. A frame that cannot be parsed at all writes neither. An entry the stats stream filter ignores (see "Silent markets" under [Funding](#funding)) writes no funding but still writes its mark: its market's own stream may send nothing, and a copy of an entry the market has already taken, from the stream it left, is at a `(slot, slotIndex)` already taken, so the order rule drops it (and counts it as out of order).
-- **Cadence, measured:** two 10-minute captures of SOL, SPCX, GOOGL and GOLD on 21 December 2026, each with 599 stats frames per market (one a second).
+The two new Avro streams follow the [event segment layout](#segment-layout)
+under `phoenix/funding` and `phoenix/mark`. The default window is 900 seconds.
+The recorder flushes funding after each row and targets 15 seconds for mark
+blocks. These are process buffers. A flush does not guarantee disk durability.
+Both writers use the time the statistics feed stopped as their final boundary.
 
-  | Capture | Rows a second per market | Mark or oracle changed | `openInterest` changed | Longest gap between rows |
-  | --- | ---: | ---: | ---: | ---: |
-  | 09:57–10:07 UTC (US markets closed) | 0.85–0.89 | 66–148 times | 7–11 times | 2.4 s |
-  | 16:22–16:32 UTC (US markets open) | 1.00 | 126–290 times | 7–11 times | 3.5 s |
+A silent subscription triggers a per-market retry after
+`PHOENIX_STATS_SILENCE_SECONDS` (default 120). A retry acknowledgement alone
+cannot restore coverage. The recorder tracks entry arrival, valid funding
+counters and valid marks separately. A bad mark can leave funding usable.
+A broken counter chain requires a new starting value.
 
-  So the stream is close to a row per frame: `markPriceSlot` moves in almost every frame even when the mark does not. A 10-minute recorder run on SOL, BTC and ETH (16:47–16:57 UTC, `AVRO_CODEC=zstandard`) wrote 598–599 rows per market, 1.00 a second, about 24–29 bytes a row after compression: about 2–3 MB a day per market on 15-minute segments, against about 20 MB for SOL's book. Its `midPrice` equalled the mid of the newest image at or before the row's `(slot, slotIndex)` on 594–598 of each market's rows (to the float noise above).
-- **Durability:** the writer thread writes rows through to the file on the book's flush interval, `PHOENIX_EVENTS_FLUSH_SECONDS` (see "Durability" under [Output](#output)): at its first rotation check (once a second) at least that long after the last time, as one Avro block, and when the segment closes. The interval is counted on the clock the rotation checks carry, not from when the last write returned as the book's is. A killed recorder loses about that interval of marks, plus rows still queued for the writer thread. With the timed flush off (`0`), rows are still written through once a minute: the write-through is also what shows a reopened writer works (see "Writer failures" below). A run's last mark segment ends where the feed stopped, as the book's and funding's do (see "End of a run" under [Output](#output)). A row per block, as funding does, would make the stream several times larger: estimated at about 110 bytes a row (a block's count, size and 16-byte sync marker, and a compression frame per row), against the 24–29 measured with a block a minute. Shorter blocks compress less; the cost for mark rows has not been measured.
-- **Writer failures:** as for funding (see "Writer failures" under [Funding](#funding)): a failed mark writer stops that market's mark only, never its funding, the book or another market; the market's mark is degraded, warned about every 5 minutes, and gets a new writer after 30 s doubling to 15 minutes, which writes a row at the next entry. It stays degraded until the new writer has written a row through, which takes until its first rotation check, and the exit report lists the spans with no rows. Since rows are written through once a flush interval, a failed write-through is noticed up to about that long after the rows it lost (funding's within about a second), so a logged span can start up to that long after rows stopped reaching the file; the rows themselves mark the gap exactly.
-- **Reading it:** rows are in receive order. A span with no rows is either a mark that did not change (rare, see the cadence above) or no data: a restart (a hole between segment files), a stats subscription that did not cover the market (logged), or a degraded writer (logged and in the exit report). Each segment's first row is the price as that segment began.
-- **Coverage:** mark segments sit beside the book's under `phoenix/` and count toward the venue's coverage in the market-data catalog, as funding's do; replay reads only the book stream.
-- **Schema:** [phoenix_mark.avsc](../../../crates/market_data/schemas/phoenix_mark.avsc) (`trade.phoenix.mark.v1`). Each header carries `exchange`, `stream` (`mark`), `symbol`, `venue_symbol` and `market_definition`, as funding's does.
-- **Fixture:** `tests/fixtures/phoenix/mark/stats-0958.jsonl`, the first 20 `marketStatsV2` frames of the 09:57 UTC capture above (SPCX, GOOGL, GOLD and SOL).
+### Funding
+
+Funding is a periodic payment between holders of opposing positions. Phoenix
+reports a cumulative counter in quote lots per base lot. One quote lot is
+0.000001 USDC. The archive retains the integer counter, observed changes,
+settlement marks when available and REST observations that identify settlement
+intervals. REST requests for these observations are spaced 500 ms apart by
+default (`PHOENIX_ANCHOR_REQUEST_GAP_MS`). A rate limit hold survives restart.
+
+**Reading it.** Only a change between connected socket observations establishes
+a payment. An eligible REST observation ties the new counter to the hour.
+A step may arrive up to 60 seconds before the hour starts. A counter change
+across a gap cannot be allocated to individual hours. A zero requires an
+unbroken chain from before the hour until at least 60 seconds after both its
+start and the first observation naming it. Ambiguous hours remain unknown.
+The reader flags intervals other than 3,600 seconds as unsupported.
+
+### Point-in-time research
+
+`phoenix::research::funding::FundingReader::as_of` uses only rows available
+at the requested receive time for that market. For example, a late REST
+observation can resolve an unknown payment for a later query without
+changing what was known earlier. `research::pnl::funding_pnl` applies a
+payment once to a modeled signed position. Missing positions or settlements
+leave the result incomplete. This estimates the funding component of profit
+and loss. Public data cannot establish individual account settlement.
+
+The mark archive preserves price text and mark slot, plus ticks when
+representable. A change in mark, slot of the mark or oracle price triggers
+a sample. Midpoint and open interest alone do not.
+`research::mark::MarkReader` distinguishes fresh, stale and missing samples.
+Use receive time for as-of queries. Independent sockets can receive events
+from the same slot at different times.
+
+### Archive checks
+
+Run the examples with `cargo run -p monte-market-data --example NAME --`
+followed by their arguments. Use finalized live files by default. Backfilled
+events have synthetic receive times and cannot establish live ordering.
+
+| Example | What to check |
+| --- | --- |
+| `phoenix_funding_check` | Compare hourly payments with a saved or fetched Phoenix funding overview and optional rate history. |
+| `phoenix_funding_asof` | Export per-hour answers and optional position-based payments. Use `--as-of` or `--as-of-each-hour` in backtests. Reserve `--final` for hindsight analysis. |
+| `phoenix_mark_check` | Check ordering, coverage and sampled midpoints against nearby live book images. Set both time bounds to enforce a coverage limit. |
+| `phoenix_trade_alignment` | Measure whether trades arrived before or after the corresponding book image and flag older images that followed a trade. |
+| `phoenix_hourly_reconcile` | Supply the root, exact venue symbol, UTC hour start and saved Phoenix 1h candles JSON array. Check continuous coverage through ten seconds after the hour, trade sequence gaps within the hour, duplicate IDs, price bounds, volume and quote notional. |
+
+The hourly check uses venue time for bucketing. It compares floating-point
+totals with a relative tolerance of 10⁻⁹. The number of taker orders is a
+lower bound on fills. The live event schema does not contain individual
+fill counts or exact lot totals. The [12-hour validation](./validation/phoenix-12h.md)
+describes the additional evidence available from an earlier recorder and
+the checks still needed for this version.
 
 ## Recording and Development
 
-Shared recorder runtime settings, supervision, and spool rules: [Live Recording Setup](../../operations/recorder-setup/README.md).
+### Recorded Instruments File
 
-### Configuration
+```json
+{
+  "instruments": [
+    { "symbol": "SOL" },
+    { "symbol": "SNDK", "asset_id": 65548 }
+  ]
+}
+```
 
-- **Binary & code:** `phoenix_recorder` (`crates/market_data_recorder/src/bin/phoenix_recorder.rs`), market definitions and naming in `crates/venues/src/phoenix.rs`, recorder and parser in `crates/market_data/src/phoenix/`, replay in `crates/market_data/src/replay/phoenix.rs`.
-- **`production-services.json` recorder entry:**
+### Backfill from S3 / CDN or Local Export
 
-  ```json
-  {
-    "name": "phoenix",
-    "binary": "phoenix_recorder",
-    "instruments": [
-      { "symbol": "SOL" },
-      { "symbol": "BTC" },
-      { "symbol": "ETH" },
-      { "symbol": "ORCA" }
-    ]
-  }
-  ```
-
-  List every market in the one unit's `instruments`, spelled as Phoenix spells it (`kBONK`, not `KBONK`). `"comment"` is optional and ignored. For manual runs, pass the same `{"instruments": [...]}` JSON via `MARKET_DATA_RECORDED_INSTRUMENTS`. Restart `monte-recorder-<name>` after editing `instruments`.
-
-- **Environment variables:**
-
-  | Variable | Default | Notes |
-  | --- | --- | --- |
-  | `PHOENIX_WS_URL` | `wss://perp-api.phoenix.trade/v1/ws` | Public WebSocket URL |
-  | `PHOENIX_API_URL` | `https://perp-api.phoenix.trade` | REST origin for `/v1/view/exchange/markets` startup resolution and the funding anchors' `/v1/view/exchange/market/{symbol}` |
-  | `PHOENIX_DATA_SILENCE_SECONDS` | `120` | Maximum seconds the socket may carry no accepted image or valid trade while other frames still arrive. Must be at least 1 |
-  | `PHOENIX_STATS_SILENCE_SECONDS` | `120` | Seconds a covered market may send no `marketStatsV2` entry before it is silent and asked for again alone (see "Coverage per market" under [Funding](#funding)). Must be at least 1 |
-  | `PHOENIX_BOOK_MAX_AGE_SECONDS` | `120` | Seconds a market's seeded book may go without an accepted image before it is unseeded. Whole seconds for every market, with per-market overrides by Phoenix symbol: `120`, `ORCA=300`, `120,ORCA=300`. `0` turns it off. Naming a market not recorded stops the recorder at startup |
-  | `PHOENIX_BOOK_AFTER_TRADE_SECONDS` | `10` | Seconds after the first trade since a market's last image within which an image must be accepted, or the book is unseeded. Same form as above |
-  | `PHOENIX_ANCHOR_REQUEST_GAP_MS` | `500` | Milliseconds from the start of one funding anchor request to the next, across all markets (see `IntervalAnchor` under [Funding](#funding)). Whole milliseconds, at most 10000 (60 markets' boundary fetches then end 10 minutes into the hour); `0` sends each request as soon as the one before returns |
-  | `PHOENIX_EVENTS_FLUSH_SECONDS` | `15` | Seconds between flushes of a market's open events and mark segments to their files while rows come (see "Durability" under [Output](#output) and under [Mark price](#mark-price)). Whole seconds; `0` turns the timed flush off, so events rows wait for a full 1 MB block or the segment's close, and mark rows are written through once a minute |
-
-::: details Local smoke-test command
-```bash
-printf '{"instruments":[{"symbol":"SOL"},{"symbol":"ORCA"}]}\n' > /tmp/phoenix-recorded.json
-MARKET_DATA_ROOT=/tmp/phoenix-md \
+```sh
+MARKET_DATA_ROOT=/data/market_data/fal \
 MARKET_DATA_SEGMENT_SPOOL=none \
-MARKET_DATA_RECORDED_INSTRUMENTS=/tmp/phoenix-recorded.json \
-RUN_SECONDS=15 \
-cargo run -p monte-market-data-recorder --bin phoenix_recorder
-```
-:::
-
-### Output
-
-```text
-MARKET_DATA_ROOT/phoenix/events/<SYMBOL>USDCP/YYYY/MM/DD/<segment_start_ns>_<segment_end_ns>.avro
+MARKET_DATA_RECORDED_INSTRUMENTS=/path/to/phoenix_instruments.json \
+PHOENIX_HISTORY_BASE_URL=https://<history-origin>/history/v1 \
+WRITE_START_NS=1797465600000000000 \
+WRITE_END_NS=1797552000000000000 \
+cargo run -p monte-market-data-backfill --bin phoenix_backfill
 ```
 
-- **Market directory:** the canonical symbol (`SOLUSDCP`, `KBONKUSDCP`), so no mixed case reaches a path. Each header carries `exchange`, `stream`, `symbol`, `venue_symbol` and `market_definition`, and each events header also `execution_band` (`filtered`; absent from files written by a recorder older than this key, which subscribed the same way).
-- **Durability:** each market's writer thread flushes its open events segment to the file every `PHOENIX_EVENTS_FLUSH_SECONDS` (15 s) while rows come, on the recorder's 1 s rotation tick, and does nothing for a market with no row since its last flush; the interval runs from when the last flush returned, so on slow storage flushes never queue up. Funding rows are flushed one by one (see [Funding](#funding)), mark rows on the same interval as events (see [Mark price](#mark-price)). A killed recorder (SIGKILL, out of memory) therefore loses up to about the interval (15–16 s at the default) of each market's book, trade and mark rows, plus any rows still queued for a writer thread; the next start finalizes what was flushed, named for its last readable row. A flush reaches the operating system, not the disk, so a host crash or power loss can lose more. Each flushed block is compressed on its own, and whole-book images compress far better beside each other, so a shorter interval loses less on a kill and takes more bytes. Measured on four markets' book rows (see [Known Limits](./phoenix-verification.md#known-limits)):
+Or run via `scripts/market_data/backfill.py --exchange phoenix`. Set
+`PHOENIX_HISTORY_LOCAL_DIR` instead of `PHOENIX_HISTORY_BASE_URL` for local
+`--output-dir` dry runs, and `PHOENIX_HISTORY_CACHE_DIR` to cache immutable
+SHA-256-verified Parquet objects on disk.
 
-  | Interval | A kill loses up to about | Bytes against 1 MB blocks, zstd default (level 19) | Range per market (default level) |
-  | --- | --- | ---: | --- |
-  | 5 s | 5 s | 3.3 times (4.0) | ETH 2.0 to ORCA 13.9 |
-  | **15 s (default)** | 15 s | 1.8 times (2.1) | ETH 1.4 to ORCA 6.5 |
-  | 30 s | 30 s | 1.4 times (1.5) | BTC 1.2 to ORCA 4.0 |
-  | 60 s | 60 s | 1.16 times (1.23) | BTC 1.04 to ORCA 2.7 |
-  | `0` (off) | everything since the segment opened, for a market that has not filled a 1 MB block | 1 | |
+By default, `phoenix_backfill` warns on stderr and continues if a daily book
+manifest has `closing_snapshot_verified=false` or any `drift_warnings`.
+Set `PHOENIX_REQUIRE_VERIFIED_BOOK=true` to fail on either condition (including
+on the previous day when its closing image is needed to seed an opening
+window). The old `PHOENIX_ALLOW_UNVERIFIED_BOOK` setting is ignored. Schema,
+SHA-256, byte count, and row count checks remain mandatory.
 
-  On SIGINT or SIGTERM every open segment is finalized: the recorder closes every market's events, funding and mark writers at once, so a stop on slow storage takes about one writer's close rather than one per writer, and the generated unit waits 180 s (`TimeoutStopSec=180`, against 60 s for other recorders) before systemd kills it.
-- **End of a run:** the last segment of each stream is named for the moment the recorder stopped reading the socket, never at or before its last row, however long its writer then takes to drain its queue and close. Replay unseeds a market's book there when a later recording follows (see "Recorder outages" under [Gaps and Validity](#gaps-and-validity)). A segment left open by a killed run is named for its last readable row instead, which is all the next start knows.
-- **Live stream:** source is `PHOENIX`, subject is `md.phoenix.<symbol>.default` (e.g. `md.phoenix.solusdcp.default`).
-- **Schema:** [phoenix_market_event.avsc](../../../crates/market_data/schemas/phoenix_market_event.avsc): the shared level-event shape plus `slot` and `slotIndex` on every row and the trade extras above. `slotIndex` is `["null","int"]` (default null), null on an image sent without one and on an empty book the recorder made itself (`slot` 0); files recorded before it became nullable hold a plain `int`, carry their own schema and replay unchanged.
-- **Fixtures:** raw frames for SOL, BTC, ETH, ORCA and kBONK in `tests/fixtures/phoenix/messages.jsonl`; recordings under `tests/fixtures/market_data/phoenix/` of SOL and BTC (18 December 2026, 07:11:36–07:15:00 UTC) and of ETH (19 December 2026, 05:11:31–05:15:00 UTC), sampled by `tests/test_phoenix_signal_sampling.py` and `tests/test_phoenix_eth_signal_sampling.py`; and in `tests/fixtures/phoenix/funding/`, the `marketStatsV2` frames and REST answers around the 09:00 UTC step of 18 December (SOL, BTC and ETH, market views for SOL and BTC) and ETH's 05:00 UTC step of 19 December, and ORCA's recorded funding segment for 19:00 UTC on 18 December (a negative step) with the overview's settled hour; and in `tests/fixtures/phoenix/mark/`, `marketStatsV2` frames of SPCX, GOOGL, GOLD and SOL from 21 December (see [Mark price](#mark-price)).
+The Python backfill command checks the resolved listings and verification
+policy before resuming a staged window. Choose a fresh `--staging-root` if
+either changes or if the staged files predate this check.
 
-### Venue documentation
+Backfill retries are idempotent: each backfill segment records its run window
+in the Avro header. Re-running a completed window is a no-op, and retrying an
+interrupted window preserves finished segments while rebuilding only the
+unfinished segment atomically via rename. Overlapping segments from a different
+run window are refused rather than overwritten.
 
-- [Phoenix WebSocket API](https://docs.phoenix.trade/api/websocket)
-- Phoenix Rise SDK, `Ellipsis-Labs/rise-public` (defines the `trades` and `orderbook` channels the public docs omit)
+### Segment Layout
+
+- Path: `phoenix/events/<SYMBOL>/YYYY/MM/DD/<start_ns>_<end_ns>.avro`
+- Window: 15 minutes (`SEGMENT_SECONDS=900`), `AVRO_CODEC` defaulting to `zstandard`.
+- Schema: `crates/market_data/schemas/phoenix_market_event.avsc` (`LevelArchive` / `DirectPriceSize`).

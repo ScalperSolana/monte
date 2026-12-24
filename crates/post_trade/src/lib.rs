@@ -97,6 +97,9 @@ pub enum ActionTriggerType {
     /// A feed's book crossed (best bid above best ask), so every open order
     /// was cancelled.
     CrossedBook,
+    /// A feed whose book the strategy needs lost it after having one, as
+    /// after an empty snapshot, so every open order was cancelled.
+    UnseededFeed,
     /// Live only: a feed lost messages on the way here, so its book may be
     /// wrong and every open order was cancelled.
     FeedGap,
@@ -224,6 +227,8 @@ impl DecisionContextRecord {
     }
 }
 
+pub use monte_core::MarketDataTrigger;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ActionRecord {
     pub timestamp: Timestamp,
@@ -236,6 +241,9 @@ pub struct ActionRecord {
     pub strategy_mode: RecordStrategyMode,
     pub action_type: ActionType,
     pub trigger_type: ActionTriggerType,
+    /// Envelope that drove this packet cycle, shared by all actions in the cycle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_data_trigger: Option<std::sync::Arc<MarketDataTrigger>>,
     pub internal_order_id: Option<InternalOrderId>,
     pub venue_order_id: Option<VenueOrderId>,
     /// For a modify, the order it replaces; `internal_order_id` is the new order
@@ -298,6 +306,7 @@ impl ActionRecord {
                     ActionType::Submit
                 },
                 trigger_type,
+                market_data_trigger: None,
                 internal_order_id: Some(request.internal_order_id.clone()),
                 venue_order_id: None,
                 parent_internal_order_id: None,
@@ -330,6 +339,7 @@ impl ActionRecord {
                     strategy_mode: context.strategy_mode,
                     action_type: ActionType::Cancel,
                     trigger_type,
+                    market_data_trigger: None,
                     internal_order_id: Some(request.internal_order_id.clone()),
                     venue_order_id: request.venue_order_id.clone(),
                     parent_internal_order_id: None,
@@ -358,6 +368,7 @@ impl ActionRecord {
                 strategy_mode: context.strategy_mode,
                 action_type: ActionType::Modify,
                 trigger_type,
+                market_data_trigger: None,
                 internal_order_id: Some(request.submit.internal_order_id.clone()),
                 venue_order_id: request.cancel.venue_order_id.clone(),
                 parent_internal_order_id: Some(request.cancel.internal_order_id.clone()),

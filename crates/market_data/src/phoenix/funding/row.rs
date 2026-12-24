@@ -1,10 +1,11 @@
 //! One funding row as `phoenix_funding.avsc` lays it out.
 
+use crate::phoenix::QUOTE_LOT_DECIMALS;
 use apache_avro::types::Value;
-use monte_venues::phoenix::QUOTE_LOT_DECIMALS;
 
+/// A funding row's `rowKind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::phoenix) enum RowKind {
+pub enum RowKind {
     SegmentSeed,
     CumulativeStep,
     IntervalAnchor,
@@ -121,7 +122,7 @@ impl FundingRow {
             ),
             (
                 "quoteLotDecimals".to_owned(),
-                Value::Int(QUOTE_LOT_DECIMALS),
+                Value::Int(i32::from(QUOTE_LOT_DECIMALS)),
             ),
             (
                 "fundingIntervalSeconds".to_owned(),

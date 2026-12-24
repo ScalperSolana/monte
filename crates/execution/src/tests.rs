@@ -46,6 +46,84 @@ fn maker_rebate_is_a_negative_fee_but_nonfinite_fees_are_rejected() {
 }
 
 #[test]
+fn reused_order_ids_follow_actor_side_and_nonce_across_failed_batches() {
+    let mut manager = OrderManager::new("Strategy:α");
+    let submit = |actor: &str, side, quantity| OrderIntent::SubmitLimit {
+        actor_id: ActorId::from(actor),
+        instrument: InstrumentId::from("KURU1.MONUSDC"),
+        side,
+        price: 99.5,
+        quantity,
+        post_only: true,
+    };
+    let actors = ["Quoter:a", "Quoter:longer_β", "Quoter:a"];
+    let mut saved = Vec::new();
+    for actor in actors {
+        let requests = manager
+            .apply_intents(
+                [Side::Buy, Side::Sell, Side::Buy, Side::Sell].map(|side| submit(actor, side, 1.0)),
+                100,
+            )
+            .unwrap();
+        for request in requests {
+            let nonce = saved.len() + 1;
+            let side = if nonce % 2 == 1 { "buy" } else { "sell" };
+            let expected = format!("Strategy:α|{actor}|{side}|{nonce}");
+            saved.push((request.internal_order_id().clone(), expected));
+        }
+        assert!(
+            manager
+                .apply_intents(
+                    [
+                        submit("Quoter:other", Side::Buy, 2.0),
+                        submit(actor, Side::Sell, 0.0)
+                    ],
+                    101,
+                )
+                .is_err()
+        );
+        assert_eq!(manager.orders().len(), saved.len());
+    }
+    for (id, expected) in saved {
+        assert_eq!(id.as_str(), expected);
+        assert!(manager.live_order(&id).is_some());
+    }
+}
+
+#[test]
+fn cancel_batch_skips_ineligible_orders_and_preserves_creation_order() {
+    let mut manager = OrderManager::new("Strategy:test");
+    let submit = || submit_bid_on("KURU1.MONUSDC");
+    let bids = manager
+        .apply_intents([submit(), submit(), submit()], 1)
+        .unwrap();
+    let cancel = |actor: &str, instrument: &str| OrderIntent::CancelOrder {
+        actor_id: ActorId::from(actor),
+        instrument: InstrumentId::from(instrument),
+        internal_order_id: bids[0].internal_order_id().clone(),
+    };
+    let cancels = manager
+        .apply_intents(
+            [
+                cancel("Quoter:wrong", "KURU1.MONUSDC"),
+                cancel("Quoter:q1", "KURU1.OTHER"),
+                cancel_bid(),
+                cancel("Quoter:q1", "KURU1.MONUSDC"),
+                cancel_bid(),
+            ],
+            2,
+        )
+        .unwrap();
+    assert_eq!(cancels.len(), 2);
+    assert_eq!(cancels[0].internal_order_id(), bids[0].internal_order_id());
+    assert_eq!(cancels[1].internal_order_id(), bids[1].internal_order_id());
+    assert_eq!(
+        status(&manager, bids[2].internal_order_id()),
+        OrderStatus::PendingSubmit
+    );
+}
+
+#[test]
 fn submit_limit_creates_pending_order_and_venue_request() {
     let mut manager = OrderManager::new("Strategy:test");
 
@@ -1699,29 +1777,6 @@ fn an_order_waiting_for_its_fill_can_expire_after_a_partial_fill() {
     assert_eq!(order.remaining_quantity, 0.0);
 }
 
-/// An order waiting in `PendingFill` can also expire with no fill at all: on
-/// KURU2 a placement that matched nothing and would not rest is answered with
-/// its accept, then Expired, and a cancel can be refused between the two.
-#[test]
-fn an_order_waiting_for_its_fill_can_expire_without_a_fill() {
-    let bid = InternalOrderId::from("Strategy:test|Quoter:q1|buy|1");
-    let mut manager = manager_with_live_bid();
-    manager.apply_intents([cancel_bid()], 120).unwrap();
-    manager
-        .apply_order_event(cancel_rejected(130, &bid, RejectReason::OrderAlreadyFilled))
-        .unwrap();
-    manager
-        .apply_order_event(OrderEvent::Expired {
-            timestamp: 140,
-            internal_order_id: bid.clone(),
-            transaction_hash: None,
-        })
-        .unwrap();
-    let order = manager.live_order(&bid).unwrap();
-    assert_eq!(order.status, OrderStatus::Expired);
-    assert_eq!(order.filled_quantity, 0.0);
-}
-
 /// A fill that arrives after its order expired still happened, so it counts,
 /// as after a cancel: a cancel refused as filled promised it, and the expiry
 /// of the remainder overtook it. The order stays expired.
@@ -1740,6 +1795,11 @@ fn a_fill_after_its_order_expired_still_counts() {
             transaction_hash: None,
         })
         .unwrap();
+    // An order in PendingFill can expire before any fill reaches us.
+    let order = manager.live_order(&bid).unwrap();
+    assert_eq!(order.status, OrderStatus::Expired);
+    assert_eq!(order.filled_quantity, 0.0);
+
     manager
         .apply_order_event(bid_fill(150, &bid, "fill-1", 4.0))
         .unwrap();
@@ -3564,6 +3624,10 @@ fn grouped_fill_is_accounted_once_without_assigning_a_modify() {
         transaction_hash: None,
     };
     let mut invalid = trade.clone();
+    // A numeric suffix could collide with a future individual order.
+    invalid.venue_order_id = "88|buy|5".into();
+    assert!(manager.apply_order_event(invalid.into_event(125)).is_err());
+    let mut invalid = trade.clone();
     // Acknowledged orders still cannot be candidates.
     invalid.candidates[1] = parent;
     assert!(manager.apply_order_event(invalid.into_event(125)).is_err());
@@ -3595,4 +3659,296 @@ fn grouped_fill_is_accounted_once_without_assigning_a_modify() {
             })
             .unwrap();
     }
+}
+
+#[test]
+fn late_ack_after_pre_ack_cancel_was_accepted_changes_nothing() {
+    let mut manager = OrderManager::new("Strategy:test");
+    let requests = manager
+        .apply_intents(
+            [OrderIntent::SubmitLimit {
+                actor_id: ActorId::from("Quoter:q1"),
+                instrument: InstrumentId::from("KURU1.MONUSDC"),
+                side: Side::Buy,
+                price: 99.5,
+                quantity: 5.0,
+                post_only: false,
+            }],
+            100,
+        )
+        .unwrap();
+    let order_id = requests[0].internal_order_id().clone();
+
+    manager
+        .apply_intents(
+            [OrderIntent::CancelOrder {
+                actor_id: ActorId::from("Quoter:q1"),
+                instrument: InstrumentId::from("KURU1.MONUSDC"),
+                internal_order_id: order_id.clone(),
+            }],
+            101,
+        )
+        .unwrap();
+    assert_eq!(status(&manager, &order_id), OrderStatus::PendingSubmitAndCancel);
+
+    manager
+        .apply_order_event(OrderEvent::CancelAccepted {
+            timestamp: 102,
+            internal_order_id: order_id.clone(),
+            transaction_hash: None,
+        })
+        .unwrap();
+    assert_eq!(status(&manager, &order_id), OrderStatus::Canceled);
+
+    let applied = manager
+        .apply_order_event(OrderEvent::Accepted {
+            timestamp: 103,
+            internal_order_id: order_id.clone(),
+            venue_order_id: VenueOrderId::from("late-v1"),
+            transaction_hash: None,
+        })
+        .unwrap();
+    assert_eq!(applied, None);
+    let order = manager.live_order(&order_id).unwrap();
+    assert_eq!(order.status, OrderStatus::Canceled);
+    assert_eq!(order.venue_order_id, None);
+    assert_eq!(order.updated_timestamp, 102);
+    assert!(!manager.has_open_orders());
+}
+
+#[test]
+fn late_ack_after_terminal_fill_or_expiry_changes_nothing_while_rejected_errors() {
+    let instrument = InstrumentId::from("KURU1.MONUSDC");
+    let submit = |manager: &mut OrderManager, ts: monte_core::Timestamp| {
+        manager
+            .apply_intents(
+                [OrderIntent::SubmitLimit {
+                    actor_id: ActorId::from("Quoter:q1"),
+                    instrument: instrument.clone(),
+                    side: Side::Buy,
+                    price: 99.5,
+                    quantity: 5.0,
+                    post_only: false,
+                }],
+                ts,
+            )
+            .unwrap()[0]
+            .internal_order_id()
+            .clone()
+    };
+
+    // Filled before Accepted
+    let mut filled_mgr = OrderManager::new("Strategy:test");
+    let filled_id = submit(&mut filled_mgr, 100);
+    filled_mgr
+        .apply_order_event(OrderEvent::Filled {
+            timestamp: 101,
+            internal_order_id: filled_id.clone(),
+            fill_id: "fill-1".to_owned(),
+            liquidity: FillLiquidity::Passive,
+            side: Side::Buy,
+            price: 99.5,
+            quantity: 5.0,
+            fee_quote: 0.0,
+            transaction_hash: None,
+            left_book: true,
+        })
+        .unwrap();
+    assert_eq!(
+        filled_mgr
+            .apply_order_event(OrderEvent::Accepted {
+                timestamp: 102,
+                internal_order_id: filled_id.clone(),
+                venue_order_id: VenueOrderId::from("v-filled"),
+                transaction_hash: None,
+            })
+            .unwrap(),
+        None
+    );
+    assert_eq!(status(&filled_mgr, &filled_id), OrderStatus::Filled);
+
+    // Expired before Accepted
+    let mut expired_mgr = OrderManager::new("Strategy:test");
+    let expired_id = submit(&mut expired_mgr, 200);
+    expired_mgr
+        .apply_order_event(OrderEvent::Expired {
+            timestamp: 201,
+            internal_order_id: expired_id.clone(),
+            transaction_hash: None,
+        })
+        .unwrap();
+    assert_eq!(
+        expired_mgr
+            .apply_order_event(OrderEvent::Accepted {
+                timestamp: 202,
+                internal_order_id: expired_id.clone(),
+                venue_order_id: VenueOrderId::from("v-expired"),
+                transaction_hash: None,
+            })
+            .unwrap(),
+        None
+    );
+    assert_eq!(status(&expired_mgr, &expired_id), OrderStatus::Expired);
+
+    // Rejected never reached the book, so Accepted remains an invalid transition.
+    let mut rejected_mgr = OrderManager::new("Strategy:test");
+    let rejected_id = submit(&mut rejected_mgr, 300);
+    rejected_mgr
+        .apply_order_event(OrderEvent::Rejected {
+            timestamp: 301,
+            internal_order_id: rejected_id.clone(),
+            reason: RejectReason::VenueError("post-only".to_owned()),
+            transaction_hash: None,
+        })
+        .unwrap();
+    let err = rejected_mgr
+        .apply_order_event(OrderEvent::Accepted {
+            timestamp: 302,
+            internal_order_id: rejected_id,
+            venue_order_id: VenueOrderId::from("v-rejected"),
+            transaction_hash: None,
+        })
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        OrderManagerError::InvalidTransition {
+            status: OrderStatus::Rejected,
+            event: "accepted",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn inline_order_batch_spills_and_rolls_back_in_reverse_order() {
+    let mut manager = OrderManager::new("Strategy:test");
+    let submit = || submit_bid_on("KURU1.MONUSDC");
+    let pair = manager
+        .apply_intents_inline([submit(), submit()], 1)
+        .unwrap();
+    assert!(!pair.spilled());
+    let mut invalid = submit();
+    if let OrderIntent::SubmitLimit { quantity, .. } = &mut invalid {
+        *quantity = 0.0;
+    }
+    assert!(
+        manager
+            .apply_intents_inline([cancel_bid(), cancel_bid(), submit(), invalid], 2)
+            .is_err()
+    );
+    assert_eq!(manager.orders().len(), 2);
+    let batch = manager
+        .apply_intents_inline([cancel_bid(), cancel_bid(), submit()], 3)
+        .unwrap();
+    assert!(batch.spilled());
+    assert_eq!(batch[0].internal_order_id(), pair[0].internal_order_id());
+    assert_eq!(batch[1].internal_order_id(), pair[1].internal_order_id());
+    assert_eq!(
+        batch[2].internal_order_id().as_str(),
+        "Strategy:test|Quoter:q1|buy|3"
+    );
+}
+
+#[test]
+fn numeric_handles_verify_wire_ids_and_survive_wrap_and_revert() {
+    let mut manager = OrderManager::new("Strategy:test");
+    let batch = manager
+        .apply_intents((0..130).map(|_| submit_bid_on("KURU1.MONUSDC")), 100)
+        .unwrap();
+    let id = |n| InternalOrderId::from(format!("Strategy:test|Quoter:q1|buy|{n}"));
+    assert_eq!(manager.orders().len(), 130);
+    assert_eq!(
+        manager.ordered_values().nth(70),
+        manager.orders().values().nth(70)
+    );
+    {
+        let mut orders = manager.ordered_values();
+        for (remaining, expected) in (1..=130).rev().zip(manager.orders().values()) {
+            assert_eq!(orders.size_hint(), (remaining, Some(remaining)));
+            assert_eq!(orders.next(), Some(expected));
+        }
+        assert_eq!(orders.size_hint(), (0, Some(0)));
+        assert_eq!(orders.next(), None);
+    }
+    for n in 1..=130 {
+        assert_eq!(manager.live_order(&id(n)).unwrap().nonce, n);
+    }
+    for wrong in [
+        "Strategy:other|Quoter:q1|buy|1",
+        "Strategy:test|Quoter:q1|sell|65",
+        "Strategy:test|Quoter:q1|buy|01",
+    ] {
+        assert!(manager.live_order(&InternalOrderId::from(wrong)).is_none());
+    }
+    manager.revert_unsent_requests(&batch[..1]);
+    assert!(manager.live_order(&id(1)).is_none());
+    assert_eq!(manager.orders().len(), 129);
+    for n in [65, 129] {
+        assert_eq!(manager.live_order(&id(n)).unwrap().nonce, n);
+    }
+    manager.revert_unsent_requests(&batch[1..]);
+    assert!(manager.orders().is_empty());
+    assert!(!manager.has_open_orders());
+}
+
+#[test]
+fn archived_fills_keep_wire_identity_after_slot_reuse() {
+    let mut manager = OrderManager::new("Strategy:test");
+    for i in 1..=130 {
+        let requests = manager
+            .apply_intents([submit_bid_on("KURU1.MONUSDC")], 100)
+            .unwrap();
+        assert_eq!(manager.direct_order_count(), 1);
+        let id = InternalOrderId::from(requests[0].internal_order_id().as_str());
+        manager
+            .apply_order_event(OrderEvent::Accepted {
+                timestamp: 101,
+                internal_order_id: id.clone(),
+                venue_order_id: VenueOrderId::from(format!("v{i}")),
+                transaction_hash: None,
+            })
+            .unwrap();
+        manager
+            .apply_order_event(bid_fill(102, &id, "fill", 10.0))
+            .unwrap();
+        assert_eq!(manager.direct_order_count(), 0);
+    }
+    manager
+        .apply_intents([submit_bid_on("KURU1.MONUSDC")], 103)
+        .unwrap();
+    assert_eq!(manager.ordered_values().count(), 131);
+    assert!(manager.ordered_values().eq(manager.orders().values()));
+    for i in 1..=130 {
+        let id = InternalOrderId::from(format!("Strategy:test|Quoter:q1|buy|{i}"));
+        assert_eq!(manager.live_order(&id).unwrap().status, OrderStatus::Filled);
+        assert!(
+            manager
+                .apply_order_event(bid_fill(104, &id, "fill", 10.0))
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn spilled_resting_orders_cancel_oldest_first_across_slot_wraps() {
+    let mut manager = OrderManager::new("Strategy:test");
+    let batch = manager
+        .apply_intents((0..130).map(|_| submit_bid_on("KURU1.MONUSDC")), 100)
+        .unwrap();
+    for submit in batch {
+        let cancel = manager.apply_intents([cancel_bid()], 101).unwrap();
+        assert_eq!(cancel[0].internal_order_id(), submit.internal_order_id());
+        manager
+            .apply_order_event(OrderEvent::CancelAccepted {
+                timestamp: 102,
+                internal_order_id: submit.internal_order_id().clone(),
+                transaction_hash: None,
+            })
+            .unwrap();
+    }
+    assert!(!manager.has_open_orders());
+    assert_eq!(manager.unordered_values().count(), 130);
+    manager.prune_ended_unfilled(102 + PRUNED_ORDER_RETENTION_NS);
+    assert_eq!(manager.unordered_values().count(), 0);
 }

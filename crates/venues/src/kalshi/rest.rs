@@ -9,7 +9,7 @@
 use super::signing::{
     HEADER_ACCESS_KEY, HEADER_ACCESS_SIGNATURE, HEADER_ACCESS_TIMESTAMP, KalshiSigner,
 };
-use super::units::{KalshiMarketRules, parse_price_ticks, parse_qty_lots};
+use super::units::{KalshiMarketRules, parse_price_ticks};
 use super::{
     KalshiCategory, MarketDefinition, PriceRange, SCHEMA_VERSION, canonical_instrument_id,
     canonical_perp_instrument_and_quote,
@@ -25,6 +25,7 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Resolved market metadata plus parsed price/size rules.
 #[derive(Clone, Debug)]
 pub struct KalshiMarketInfo {
+    pub asset_class: Option<String>,
     pub definition: MarketDefinition,
     pub rules: KalshiMarketRules,
     pub status: String,
@@ -323,6 +324,7 @@ impl KalshiRestClient {
         };
         let rules = KalshiMarketRules::from_definition(&definition)?;
         Ok(KalshiMarketInfo {
+            asset_class: None,
             definition,
             rules,
             status: m.status.unwrap_or_default(),
@@ -382,6 +384,7 @@ impl KalshiRestClient {
         };
         let rules = KalshiMarketRules::from_definition(&definition)?;
         Ok(KalshiMarketInfo {
+            asset_class: m.asset_class,
             definition,
             rules,
             status: m.status.unwrap_or_default(),
@@ -939,6 +942,8 @@ pub fn classify_kalshi_error(err: &KalshiHttpError) -> RejectReason {
             RejectReason::InvalidOrder(summary)
         }
         "too_many_open_orders" => RejectReason::NoFreeSlot(summary),
+        // These 404s say nothing about whether an order is live.
+        "insufficient_shard_balance" | "market_not_found" => RejectReason::VenueError(summary),
         _ if err.status == 404 => RejectReason::OrderNotLive(summary),
         _ => RejectReason::VenueError(summary),
     }
@@ -1023,10 +1028,6 @@ fn derive_finest_tick(ranges: &[PriceRange], fallback: Option<&str>) -> String {
         .filter(|s| parse_price_ticks(s).is_ok_and(|t| t > 0))
         .unwrap_or("0.0100")
         .to_owned()
-}
-
-pub fn parse_count_or_zero(raw: Option<&str>) -> u64 {
-    raw.and_then(|s| parse_qty_lots(s).ok()).unwrap_or(0)
 }
 
 pub fn now_unix_ms() -> u64 {
@@ -1396,6 +1397,12 @@ mod tests {
             classify_kalshi_error(&make(404, "not_found", "")),
             RejectReason::OrderNotLive(_)
         ));
+        for code in ["insufficient_shard_balance", "market_not_found"] {
+            assert!(matches!(
+                classify_kalshi_error(&make(404, code, "")),
+                RejectReason::VenueError(_)
+            ));
+        }
         assert!(matches!(
             classify_kalshi_error(&make(429, "too_many_requests", "")),
             RejectReason::RateLimited(_)

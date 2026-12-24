@@ -151,7 +151,7 @@ Outputs (each CSV only when the spec's `output` gives its path):
 - `fills.csv`: fills, with the same columns as `responses.csv`.
 - `states.csv`: one row per strategy mode change, with PnL, drawdown, and
   fair value validity.
-- stdout JSON: single-case runs have top-level `pnl`, `closed_usd`, and
+- stdout JSON: single-case runs have top-level `num_actions`, `pnl`, `closed_usd`, and
   `instr_stats`; batch runs have a top-level `strategies` map keyed by case
   name. An `output` `summary_json` path also writes it to a file.
 
@@ -424,14 +424,15 @@ cargo run -q -p monte-runtime --bin monte_bot -- \
 
 Onboard a KURU2 strategy's trading key for Kuru Relay (owner grant plus
 EIP-7702 delegation, in one Relay request). The env file holds `RPC_URL`,
-`KURU2_OWNER_PRIVATE_KEY`, and `STRATEGY_PRIVATE_KEY`; run it where the owner
-key lives, not on the trading host. Without `--submit` it only checks and
-prints the plan. See
-[Kuru2 Live](../venues/order-entry/kuru2.md):
+`KURU2_OWNER_ADDRESS` and `STRATEGY_PRIVATE_KEY`. Use a reviewed binary on
+a trusted administration host and keep the owner key on a hardware wallet.
+Without `--submit` the tool only checks and prints the plan. For a new grant,
+choose a positive number of days under your account policy and follow the
+[owner signing procedure](../venues/order-entry/kuru2.md).
 
 ```sh
-cargo run -q -p monte-runtime --bin kuru2_onboard -- \
-  --secrets-env /path/to/onboard.env --submit
+kuru2_onboard \
+  --secrets-env "$HOME/.config/monte/onboard.env" --submit --expiry-days "$DAYS"
 ```
 
 ## Related Docs

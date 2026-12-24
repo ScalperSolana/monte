@@ -18,7 +18,9 @@
 //! Funding is secondary to the book: a bad stats frame or a failed REST call
 //! is counted, logged and skipped, and never stops the recorder.
 
-use super::parse::{MarketUnits, parse_decimal, scaled_units};
+use super::parse::{MarketUnits, parse_decimal};
+use super::stats_values::Field;
+pub(super) use super::stats_values::{WireMarketStats, parse_stats};
 use crate::recorder_common::WsStr;
 use anyhow::{Context, Result, bail, ensure};
 use monte_venues::phoenix::VENUE;
@@ -34,12 +36,13 @@ use tokio::time::{Duration, Instant, sleep_until};
 use super::parse::WireU64;
 use super::rest_hold::{self, SavedHold};
 
+pub(super) mod hours;
+pub(super) mod reading;
 mod row;
 pub(super) use row::{FundingRow, RowKind};
 mod stats_order;
 pub(super) use stats_order::ShowStatsKey;
-use stats_order::StatsKey;
-pub(super) use stats_order::{Placed, StatsOrder};
+pub(super) use stats_order::{Placed, StatsKey, StatsOrder};
 
 /// How long before the step frame the frame before it may have arrived and
 /// still give the settlement mark. Frames come about once a second; a socket
@@ -60,54 +63,6 @@ pub(super) const FUNDING_INTERVAL_SECONDS: i32 = 3_600;
 /// The REST path of one market's view, `{symbol}` appended.
 pub(super) const MARKET_VIEW_PATH: &str = "/v1/view/exchange/market/";
 
-/// A `marketStatsV2` frame. Unknown fields, the float forecasts among them,
-/// are skipped unread. `slot` and `slotIndex` may be absent or null (see
-/// [`stats_order`]); a present one must still be an unsigned integer.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct WireStats<'a> {
-    #[serde(default)]
-    pub(super) slot: Option<WireU64>,
-    #[serde(default)]
-    pub(super) slot_index: Option<WireU64>,
-    /// The markets of the subscription the frame belongs to, in Phoenix's
-    /// order: each subscribe is its own stream (see [`super::stats_coverage`]).
-    /// Kept raw, so that a tag of another shape never makes the frame
-    /// unreadable.
-    #[serde(default, borrow)]
-    pub(super) symbols: Option<&'a RawValue>,
-    #[serde(borrow)]
-    pub(super) stats: Vec<WireMarketStats<'a>>,
-}
-
-/// One market's entry in a `marketStatsV2` frame.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct WireMarketStats<'a> {
-    #[serde(borrow)]
-    pub(super) symbol: WsStr<'a>,
-    /// Whole Unix seconds.
-    pub(super) timestamp: WireU64,
-    #[serde(default, borrow)]
-    pub(super) cumulative_funding_quote_lots_per_base_lot: Option<&'a RawValue>,
-    #[serde(default, borrow)]
-    pub(super) mark_price: Option<&'a RawValue>,
-    #[serde(default)]
-    pub(super) mark_price_slot: Option<WireU64>,
-    #[serde(default, borrow)]
-    pub(super) oracle_price: Option<&'a RawValue>,
-    /// Read only for the mark stream (see `super::mark`).
-    #[serde(default, borrow)]
-    pub(super) mid_price: Option<&'a RawValue>,
-    /// Read only for the mark stream (see `super::mark`).
-    #[serde(default, borrow)]
-    pub(super) open_interest: Option<&'a RawValue>,
-}
-
-pub(super) fn parse_stats(text: &str) -> Result<WireStats<'_>> {
-    serde_json::from_str(text).context("bad marketStatsV2 frame")
-}
-
 /// A funding counter from its decimal-integer text: a JSON string such as
 /// `"-15331"` (as Phoenix sends it) or a bare JSON integer. Anything else,
 /// a fraction, an exponent, a `+`, spaces or a value past `i64`, is refused:
@@ -127,14 +82,14 @@ pub(super) fn parse_counter(raw: &str) -> Result<i64> {
 }
 
 /// A price's JSON number text as whole ticks, or `None` when it is not a
-/// positive whole number of ticks.
+/// positive whole number of ticks. A price within float noise of a tick is
+/// that tick (see `super::grid`); its text is kept as sent.
 pub(super) fn price_ticks(text: &str, units: MarketUnits) -> Option<i64> {
-    let quote_lots = scaled_units(parse_decimal(text)?, units.price_shift())?;
-    let tick = u128::from(units.tick_size_quote_lots);
-    if tick == 0 || quote_lots == 0 || !quote_lots.is_multiple_of(tick) {
+    let on_grid = super::grid::grid_ticks(parse_decimal(text)?, units)?;
+    if on_grid.ticks == 0 {
         return None;
     }
-    i64::try_from(quote_lots / tick).ok()
+    i64::try_from(on_grid.ticks).ok()
 }
 
 /// One market's entry of a stats frame, read.
@@ -163,21 +118,20 @@ impl StatsEntry {
                     &*entry.symbol
                 )
             })?;
+        let text = |field| entry.value(field).well_formed().map(str::to_owned);
         Ok(Self {
             counter: parse_counter(raw.get())?,
-            venue_ns: long(entry.timestamp.0, "stats timestamp")?
-                .checked_mul(1_000_000_000)
-                .context("stats timestamp out of range")?,
+            venue_ns: entry.venue_ns()?,
             slot: slot.map(|slot| long(slot.0, "stats slot")).transpose()?,
             slot_index: slot_index
                 .map(|index| i32::try_from(index.0).context("stats slotIndex out of range"))
                 .transpose()?,
-            mark_price: entry.mark_price.map(|raw| raw.get().to_owned()),
-            mark_price_slot: entry
-                .mark_price_slot
-                .map(|slot| long(slot.0, "markPriceSlot"))
-                .transpose()?,
-            oracle_price: entry.oracle_price.map(|raw| raw.get().to_owned()),
+            // A malformed mark or oracle is null on the rows, and a mark slot
+            // that cannot be read leaves only the settlement mark's slot
+            // null: neither is the counter's business.
+            mark_price: text(Field::MarkPrice),
+            mark_price_slot: entry.mark_price_slot().ok().flatten(),
+            oracle_price: text(Field::OraclePrice),
         })
     }
 }
@@ -344,6 +298,11 @@ impl FundingTracker {
     /// counter.
     pub(super) fn conflicts(&self) -> u64 {
         self.conflicts
+    }
+
+    /// Whether a chain is running: a frame was taken since the last break.
+    pub(super) fn has_chain(&self) -> bool {
+        self.last.is_some()
     }
 
     /// Forget the last frame, so the next one writes no step but a seed of

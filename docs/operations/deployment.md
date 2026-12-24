@@ -26,6 +26,7 @@ Related docs:
   - [Pull and rebuild](#pull-and-rebuild)
   - [Build on another host](#build-on-another-host)
   - [Running commit](#running-commit)
+- [Releases](#releases)
 - [Reference](#reference)
   - [Services config](#services-config)
   - [Recorded instruments](#recorded-instruments)
@@ -385,6 +386,48 @@ same line. `monte_bot` posts this line to the strategy log shown in LiveViewer.
 journalctl -u monte-recorder-kuru2 -o cat --no-pager | grep git_commit= | tail -1
 ```
 
+## Releases
+
+Releases are GitHub Releases of `monte`, versioned from the Conventional Commit
+titles merged to `main`.
+
+- Every push to `main` updates the Release PR, which bumps the version in
+  `pyproject.toml`, `Cargo.toml`, and `Cargo.lock`. Merging it starts the
+  release: its run builds the release commit, then waits for approval.
+- Version: a breaking change (`!` or `BREAKING CHANGE`) or a `feat` bumps the
+  minor version; any other type bumps the patch. The major version changes only
+  by hand: put `Release-As: X.0.0` in a squash commit's body.
+- Release notes list `feat`, `fix`, `perf`, and `revert` changes. They are on
+  the GitHub Release only; [the changelog](../changelog.md) stays curated by
+  hand.
+- The release commit is built without caches for `x86_64-unknown-linux-gnu`
+  (on Ubuntu 24.04, so glibc 2.39 or newer) and `aarch64-apple-darwin`, with
+  `build-release.sh --stage`.
+- Approval: a reviewer of the `release` environment approves the run's
+  `publish-release` job; the person who merged the Release PR cannot. Read the
+  release notes in the run's summary first. Build archives are kept 7 days, so
+  approve within that.
+- After approval, `publish-release` creates the `v<version>` tag and a draft,
+  uploads the assets, and publishes only if the draft holds exactly those
+  assets with the build's digests, with the notes from the run's summary.
+- Only `publish-release` can create `v*` tags: the Release PR job's GitHub App
+  cannot.
+- A failed or rejected release does not restart on a later push: re-run the
+  Release PR merge's run. No new Release PR opens until it is published.
+- A published release is immutable. Its assets are
+  `monte-<tag>-<target>.tar.gz`, each with a `.sha256`, a combined
+  `SHA256SUMS`, and build provenance attestations. Verify an archive with:
+
+  ```sh
+  gh attestation verify <archive> -R monad-xyz/monte \
+    --signer-workflow monad-xyz/monte/.github/workflows/release-please.yml \
+    --source-ref refs/heads/main \
+    --deny-self-hosted-runners
+  ```
+- The same build runs on PRs that change the release workflows, the release
+  config, `build-release.sh`, or `rust-toolchain.toml`; weekly on `main`; and
+  by hand from the Release Build workflow.
+
 ## Reference
 
 ### Services config
@@ -491,7 +534,7 @@ vs. perpetual-futures categories:
 | OKX | `okx_recorder` | `{"inst_id": "BTC-USDT-SWAP"}` | Must match unit's `OKX_CATEGORY`; hot-reloads |
 | PENDLE | `pendle_recorder` | `{"chain_id": 143, "market_address": "0x...", "kind": "both", "expected_pt_instrument": "PENDLE.143.PT_SUSDE_28JAN2027_9BF15C", "expected_yt_instrument": "PENDLE.143.YT_SUSDE_28JAN2027_9BF15C", "comment": "..."}` | Optional `kind` (`"both"` default, `"pt"`, `"yt"`), `factory_address`, `router_address`, `expected_*`, and ignored `"comment"` |
 | PENDLELOB | `pendle_lob_recorder` | `{"chain_id": 143, "market_address": "0x...", "kind": "both", "precision_decimal": 3, "expected_pt_instrument": "PENDLELOB.143.PT_SUSDE_28JAN2027_9BF15C", "expected_yt_instrument": "PENDLELOB.143.YT_SUSDE_28JAN2027_9BF15C", "comment": "..."}` | Optional `kind` (`"both"` default, `"pt"`, `"yt"`), `precision_decimal` (`-3..=3`, default `3`), `expected_*`, and ignored `"comment"`; multi-chain in one unit |
-| Phoenix | `phoenix_recorder` | `{"symbol": "SOL"}` | Symbol as Phoenix spells it (`kBONK`); crypto, equity and commodity perpetuals; one unit records all configured markets; restart to add/remove markets |
+| Phoenix Eternal | `phoenix_recorder` | `{"symbol": "SOL"}` | Hot-reloads |
 | Polymarket | `polymarket_recorder` | `{"token_id": "<clob_token_id>", "comment": "..."}` | Hot-reloads; `"comment"` is optional and ignored |
 | QFEX | `qfex_recorder` | `{"symbol": "AAPL-USD"}` | Hot-reloads |
 | Kalshi | `kalshi_recorder` | `{"category": "event", "ticker": "KXBTC-26DEC31-T100000"}` or `{"category": "perp", "ticker": "KXBTCPERP"}` | Restart |

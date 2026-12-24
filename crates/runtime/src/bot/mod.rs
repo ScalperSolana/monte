@@ -48,7 +48,7 @@ use monte_venues::kuru::{
 use monte_venues::kuru::{
     KuruCancelOrderRequest, KuruIocOrderRequest, KuruLimitOrderRequest, KuruOrderEvent,
 };
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
 use std::ffi::c_void;
@@ -169,6 +169,9 @@ fn run_with_registry(
              starting_positions in its spec"
         );
     }
+    for warning in crate::own_order_valuation::warnings(&config.strategy) {
+        eprintln!("warning: {warning}");
+    }
 
     match args.mode {
         CliMode::ValidateOnly => Ok(format!(
@@ -270,11 +273,9 @@ fn read_config(
 }
 
 fn inject_runtime_strategy(input: &str, strategy_path: &PathBuf) -> Result<String, CliError> {
-    let mut value =
-        serde_json::from_str::<Value>(input).map_err(monte_config::ConfigError::from)?;
-    let Some(object) = value.as_object_mut() else {
-        return Ok(input.to_owned());
-    };
+    // Preserve duplicate keys inside the strategy for its field validators.
+    let mut object: BTreeMap<String, &RawValue> =
+        serde_json::from_str(input).map_err(monte_config::ConfigError::from)?;
     if object.contains_key("strategy") {
         return Err(CliError::Usage(
             "runtime config files must not embed strategy; pass the strategy JSON with --strategy"
@@ -282,10 +283,10 @@ fn inject_runtime_strategy(input: &str, strategy_path: &PathBuf) -> Result<Strin
         ));
     }
     let strategy_input = fs::read_to_string(strategy_path)?;
-    let strategy = serde_json::from_str::<Value>(&strategy_input)
+    let strategy = serde_json::from_str::<&RawValue>(&strategy_input)
         .map_err(monte_config::ConfigError::from)?;
     object.insert("strategy".to_owned(), strategy);
-    serde_json::to_string(&value)
+    serde_json::to_string(&object)
         .map_err(monte_config::ConfigError::from)
         .map_err(Into::into)
 }
@@ -1033,7 +1034,9 @@ impl ShadowRuntime {
         {
             cycles.push(
                 self.runner
-                    .cancel_all_for_invalid_feed(now, trigger)
+                    .cancel_all_for_invalid_feed_with_trigger(now, trigger, || {
+                        Some(envelope.meta.market_data_trigger())
+                    })
                     .map_err(|error| CliError::Shadow(format!("{error:?}")))?,
             );
             self.record_market_cycles(&cycles);
@@ -1101,7 +1104,9 @@ impl ShadowRuntime {
         {
             cycles.push(
                 self.runner
-                    .cancel_all_for_invalid_feed(now, trigger)
+                    .cancel_all_for_invalid_feed_with_trigger(now, trigger, || {
+                        envelope.map(EnvelopeMeta::market_data_trigger)
+                    })
                     .map_err(|error| CliError::Shadow(format!("{error:?}")))?,
             );
         }
@@ -1119,6 +1124,7 @@ impl ShadowRuntime {
                 runner: &mut self.runner,
                 fill_markouts: &mut self.fill_markouts,
                 action_lifecycle_timestamps,
+                envelope,
                 cycles: Vec::new(),
             };
             self.event_loop
@@ -1214,6 +1220,7 @@ impl ShadowRuntime {
             runner: &mut self.runner,
             fill_markouts: &mut self.fill_markouts,
             action_lifecycle_timestamps: ActionLifecycleTimestamps::default(),
+            envelope: None,
             cycles: Vec::new(),
         };
         self.event_loop
@@ -1357,6 +1364,7 @@ struct ShadowRuntimeLoopHandler<'a> {
     runner: &'a mut StrategyRunner<ShadowExecutionVenue, RuntimePostTradeSink>,
     fill_markouts: &'a mut strategy_control::FillMarkouts,
     action_lifecycle_timestamps: ActionLifecycleTimestamps,
+    envelope: Option<&'a EnvelopeMeta>,
     cycles: Vec<StrategyEngineCycle>,
 }
 
@@ -1384,9 +1392,10 @@ impl EventLoopHandler for ShadowRuntimeLoopHandler<'_> {
     fn on_market_data_packet(&mut self, packet: MarketDataPacket) -> Result<(), Self::Error> {
         self.cycles.push(
             self.runner
-                .on_market_data_packet_with_action_lifecycle(
+                .on_market_data_packet_with_trigger(
                     packet,
                     self.action_lifecycle_timestamps,
+                    || self.envelope.map(EnvelopeMeta::market_data_trigger),
                 )
                 .map_err(runner_error)?,
         );
@@ -2097,6 +2106,42 @@ mod tests {
     }
 
     #[test]
+    fn read_config_preserves_order_reference_entries_for_validation() {
+        let dir = test_dir("bot-runtime-order-references");
+        let strategy_path = dir.join("strategy.json");
+        let runtime_path = dir.join("runtime.json");
+        std::fs::write(&runtime_path, runtime_config_without_strategy_json()).unwrap();
+        let load = |entries: &str| {
+            let strategy = strategy_json().replacen(
+                '{',
+                &format!(r#"{{"order_reference_price": {{{entries}}},"#),
+                1,
+            );
+            std::fs::write(&strategy_path, strategy).unwrap();
+            read_config(&runtime_path, &strategy_path, &ValidationRegistry::default())
+        };
+        for (entries, instrument) in [
+            (
+                r#""KURU2.XAUT0USDC":"Midpoint:other","KURU2.XAUT0USDC":"Midpoint:fair""#,
+                "KURU2.XAUT0USDC",
+            ),
+            (
+                r#""KURU.XAUT0USDC":"Midpoint:other","KURU1.XAUT0USDC":"Midpoint:fair""#,
+                "KURU1.XAUT0USDC",
+            ),
+        ] {
+            let error = load(entries).unwrap_err();
+            assert!(
+                error.to_string().contains(&format!(
+                    "strategy: conflicting order_reference_price for {instrument}"
+                )),
+                "{error}"
+            );
+        }
+        load(r#""KURU2.XAUT0USDC":"Midpoint:fair","KURU2.XAUT0USDC":"Midpoint:fair""#).unwrap();
+    }
+
+    #[test]
     fn read_config_rejects_inline_strategy() {
         let dir = test_dir("bot-runtime-inline-strategy");
         let runtime_path = dir.join("runtime.json");
@@ -2150,6 +2195,7 @@ mod tests {
             instrument: InstrumentId::from(instrument),
             channel: "default".to_owned(),
             market_type: None,
+            source_sequence: None,
             publisher_sequence,
             publisher_session_id: Some(session.to_owned()),
             event_ts_ns: None,
@@ -2461,6 +2507,42 @@ mod tests {
         assert!(!runtime.release_expired_feed_holds(past_hold));
     }
 
+    #[test]
+    fn external_hold_is_visible_in_status_without_changing_the_operator_mode() {
+        let config = RuntimeConfig::from_json(runtime_config_json()).unwrap();
+        let sink = open_post_trade_sink(&config, &test_output()).unwrap();
+        let mut runtime = ShadowRuntime::from_config(&config, sink, 0).unwrap();
+        let runner = &mut runtime.runner;
+        let context = strategy_control::StrategyStatusContext {
+            strategy_id: "test".into(),
+            prod_strategy_id: 0,
+            session_id: "test".into(),
+            status_subject: String::new(),
+            control_subject: String::new(),
+            wallet_monitors: Vec::new(),
+        };
+        let snapshot = |engine: &StrategyEngine| {
+            strategy_control::build_status_snapshot(
+                engine,
+                &context,
+                1,
+                1,
+                None,
+                Default::default(),
+                &Default::default(),
+            )
+        };
+        let before = serde_json::to_value(snapshot(&runner.engine)).unwrap();
+        assert!(before.get("active_holds").is_none());
+        let key = runner.engine.strategy.register_hold("connection");
+        runner.hold(key, 1).unwrap();
+        runner.engine.strategy.state.reset_to_normal();
+        let held = snapshot(&runner.engine);
+        assert_eq!(held.mode, "Stopped");
+        assert_eq!(held.active_holds, ["connection"]);
+        assert_eq!(runner.engine.strategy.state.mode, StrategyMode::Normal);
+    }
+
     fn timed_event_triggers(cycles: &[StrategyEngineCycle]) -> Vec<ActionTriggerType> {
         cycles
             .iter()
@@ -2580,6 +2662,11 @@ mod tests {
             .on_envelope(envelope("OKX.XAUUSDTP", 4), start_ns + 1_000)
             .unwrap();
         assert!(timed_event_triggers(&cycles).contains(&ActionTriggerType::FeedGap));
+        for action in cycles.iter().flat_map(|cycle| &cycle.action_records) {
+            let trigger = action.market_data_trigger.as_ref().unwrap();
+            assert_eq!(trigger.instrument.as_str(), "OKX.XAUUSDTP");
+            assert_eq!(trigger.publisher_sequence, Some(4));
+        }
         runtime.poll_venue().unwrap();
         let hold_expiry_ns = start_ns + 1_000 + FEED_GAP_HOLD_NS;
         assert_eq!(
@@ -2603,6 +2690,12 @@ mod tests {
             timed_event_triggers(&cycles)
                 .iter()
                 .all(|trigger| *trigger == ActionTriggerType::FeedHoldReleased)
+        );
+        assert!(
+            cycles
+                .iter()
+                .flat_map(|cycle| &cycle.action_records)
+                .all(|action| action.market_data_trigger.is_none())
         );
         assert!(!runtime.feed_sequences.release_cycle_due);
         assert_eq!(runtime.runner.engine.next_deadline_ns(), None);
@@ -2706,6 +2799,7 @@ mod tests {
             instrument: kuru.clone(),
             channel: "default".to_owned(),
             market_type: None,
+            source_sequence: None,
             publisher_sequence: Some(1),
             publisher_session_id: None,
             event_ts_ns: Some(block_ns),
@@ -3167,7 +3261,7 @@ mod tests {
                 snapshot("OKX.XAUUSDTP", stale),
                 now_timestamp_ns(),
                 lifecycle,
-                None,
+                Some(&envelope_meta("OKX.XAUUSDTP", Some(5), "session-1")),
             )
             .unwrap();
         assert!(
@@ -3175,7 +3269,13 @@ mod tests {
                 .iter()
                 .flat_map(|cycle| &cycle.action_records)
                 .all(|record| record.trigger_type
-                    == monte_post_trade::ActionTriggerType::StaleFeed),
+                    == monte_post_trade::ActionTriggerType::StaleFeed
+                    && record
+                        .market_data_trigger
+                        .as_ref()
+                        .unwrap()
+                        .publisher_sequence
+                        == Some(5)),
             "only the stale-feed cancels act"
         );
         runtime.poll_venue().unwrap();
@@ -4595,7 +4695,7 @@ mod tests {
             metrics: None,
             response_bbo: None,
             order_intents: Vec::new(),
-            order_requests: Vec::new(),
+            order_requests: Default::default(),
             action_records: Vec::new(),
             fill_record: None,
         }

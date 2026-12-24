@@ -31,7 +31,20 @@
 //! list is fetched. A hold that cannot be saved or read is logged, never
 //! fatal: the run still waits it out in memory.
 
-use monte_venues::phoenix::{FetchError, VENUE};
+use monte_venues::phoenix::VENUE;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum FetchError {
+    /// The API answered HTTP 429. `retry_after` is its `Retry-After` header
+    /// as sent, unparsed, if it sent one.
+    RateLimited {
+        retry_after: Option<String>,
+        message: String,
+    },
+    /// Anything else: no answer, another failed status, a body that does
+    /// not parse, or a symbol that does not resolve.
+    Failed(String),
+}
+
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use tokio::time::{Duration, sleep};

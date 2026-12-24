@@ -66,7 +66,7 @@ use monte_execution::{
     SubmitOrderRequest,
 };
 use crate::sui::exec::{Execution, ExecutionFailure, ProgrammableTransaction, Ptb, PtbError};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Why an invalid order-type combination (such as post-only IOC) is refused.
 pub const UNSUPPORTED_ORDER_TYPE: &str =
@@ -154,8 +154,16 @@ pub struct Built {
 
 pub struct AftermathPerpsOrderEntry {
     pub(super) config: OrderEntryConfig,
+    /// When each posted order expires, soonest first.
+    pub(super) expirations: BTreeSet<(u64, u128)>,
+    /// Orders reported expired but still on the book: the next transaction
+    /// cancels them.
+    pub(super) expired_order_ids: BTreeSet<u128>,
     pub(super) client_order_ids: ClientOrderIds,
     pub(super) resting_order_ids: HashMap<u128, u64>,
+    /// Orders our own transactions took off the book, until the checkpoint
+    /// stream shows it: fills from before then are still to come.
+    pub(super) ended_orders: HashMap<u128, InternalOrderId>,
 }
 
 fn rejected(
@@ -192,14 +200,19 @@ impl AftermathPerpsOrderEntry {
     pub fn new(config: OrderEntryConfig, first_client_order_id: u64) -> Self {
         Self {
             config,
+            expirations: BTreeSet::new(),
+            expired_order_ids: BTreeSet::new(),
             client_order_ids: ClientOrderIds::starting_at(first_client_order_id),
             resting_order_ids: HashMap::new(),
+            ended_orders: HashMap::new(),
         }
     }
 
-    /// Currently tracked resting venue order IDs for shutdown/fatal cancel sweeps.
+    /// Venue order IDs still on the book, expired ones included, for
+    /// shutdown/fatal cancel sweeps.
     pub fn resting_order_ids(&self) -> Vec<u128> {
         let mut ids: Vec<u128> = self.resting_order_ids.keys().copied().collect();
+        ids.extend(&self.expired_order_ids);
         ids.sort_unstable();
         ids
     }
@@ -332,7 +345,7 @@ impl AftermathPerpsOrderEntry {
         let mut orders = Vec::new();
         // Each leg, with the index of its order among `orders`.
         let mut pending: Vec<(Leg, Option<usize>)> = Vec::new();
-        let mut canceling = HashSet::new();
+        let mut canceling = BTreeSet::new();
         let mut taking_orders_in_batch = 0usize;
 
         for request in requests {
@@ -463,6 +476,7 @@ impl AftermathPerpsOrderEntry {
                 refused,
             });
         }
+        lenient.extend(self.expired_order_ids.difference(&canceling));
         let config = &self.config;
         let mut ptb = Ptb::new();
         cancel_orders(
@@ -537,6 +551,9 @@ impl AftermathPerpsOrderEntry {
                 event.client_order_id,
             ) {
                 posted.insert(client_order_id, event.order_id);
+                if let Some(expiration_ms) = event.expiration_timestamp_ms {
+                    self.expirations.insert((expiration_ms, event.order_id));
+                }
             }
         }
         let mut canceled = HashSet::new();
@@ -554,6 +571,8 @@ impl AftermathPerpsOrderEntry {
         };
 
         let taker_fills = self.taker_fills_in(execution)?;
+        // Every batch cancels them.
+        self.expired_order_ids.clear();
         let mut events = Vec::new();
         for leg in &batch.legs {
             match leg {
@@ -622,6 +641,8 @@ impl AftermathPerpsOrderEntry {
                         if let Some(cid) = prev_cid {
                             self.client_order_ids.forget(cid);
                         }
+                        self.ended_orders
+                            .insert(*order_id, internal_order_id.clone());
                         events.push(OrderEvent::CancelAccepted {
                             timestamp,
                             internal_order_id: internal_order_id.clone(),
@@ -654,6 +675,8 @@ impl AftermathPerpsOrderEntry {
                     if let Some(parent_cid) = self.resting_order_ids.remove(parent_order_id) {
                         self.client_order_ids.forget(parent_cid);
                     }
+                    self.ended_orders
+                        .insert(*parent_order_id, replacement.parent.clone());
                     let posted_id = posted.get(client_order_id).copied();
                     match posted_id {
                         // `cancel_orders` aborts unless it cancels every order,
@@ -1888,6 +1911,74 @@ mod tests {
     }
 
     #[test]
+    fn an_expired_order_is_cleared_off_the_book_by_the_next_transaction() {
+        let mut adapter = adapter();
+        let client_id = resting_bid(&mut adapter, "bid", 800);
+        let expiration = NOW_MS + 60_000;
+        assert_eq!(adapter.expire_resting_orders(expiration, TS), vec![]);
+        assert_eq!(
+            adapter.expire_resting_orders(expiration + 1, TS),
+            vec![OrderEvent::Expired {
+                timestamp: TS,
+                internal_order_id: InternalOrderId::from("bid"),
+                transaction_hash: None,
+            }]
+        );
+        assert_eq!(adapter.expire_resting_orders(expiration + 2, TS), vec![]);
+        // It is still on the book, so a sweep has to cancel it.
+        assert_eq!(adapter.resting_order_ids(), vec![800]);
+
+        let quote = |id| [OrderRequest::Submit(submit(id, Side::Buy, 1.35, 10.0))];
+        let sweeps = |batch: &Batch| calls(batch).contains(&"try_cancel_orders".to_owned());
+        // A transaction that fails clears nothing.
+        let batch = built(&mut adapter, &quote("o2"));
+        assert!(sweeps(&batch));
+        adapter.not_sent(&batch, "test", TS);
+        let batch = built(&mut adapter, &quote("o3"));
+        assert!(sweeps(&batch));
+        assert_eq!(
+            batch
+                .programmable
+                .inputs
+                .iter()
+                .filter(|i| **i == pure(&800u128))
+                .count(),
+            1
+        );
+        let outcome = execution(vec![event(
+            &Deployment::mainnet(),
+            "PostedOrder",
+            posted(801, client_id + 2),
+        )]);
+        let events = adapter.executed(&batch, &outcome, TS).unwrap();
+        assert!(
+            matches!(events.as_slice(), [OrderEvent::Accepted { .. }]),
+            "{events:?}"
+        );
+        assert_eq!(adapter.resting_order_ids(), vec![801]);
+        assert!(!sweeps(&built(&mut adapter, &quote("o4"))));
+    }
+
+    /// `cancel_orders` aborts if the parent is gone, so the same transaction
+    /// must not clear it first.
+    #[test]
+    fn a_replace_sent_before_its_parent_was_reported_expired_still_works() {
+        let mut adapter = adapter();
+        resting_bid(&mut adapter, "bid", 800);
+        assert_eq!(adapter.expire_resting_orders(NOW_MS + 60_001, TS).len(), 1);
+        let batch = built(
+            &mut adapter,
+            &[replace("bid", 800, submit("new", Side::Buy, 1.34, 10.0))],
+        );
+        let calls = calls(&batch);
+        assert!(calls.contains(&"cancel_orders".to_owned()), "{calls:?}");
+        assert!(
+            !calls.contains(&"try_cancel_orders".to_owned()),
+            "{calls:?}"
+        );
+    }
+
+    #[test]
     fn decode_checkpoint_maker_events_emits_passive_fill_and_expired() {
         let mut adapter = adapter();
         let batch = built(
@@ -1995,6 +2086,74 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// Our transaction is answered before the checkpoint that carries the
+    /// fills before it.
+    #[test]
+    fn a_partial_fill_read_after_its_order_left_the_book_still_counts() {
+        let deployment = Deployment::mainnet();
+        let oid = super::super::ids::order_id(Side::Buy, 1_350_000_000, 1);
+        let entry = || self_match(oid, Some(FIRST_CLIENT_ID));
+        let canceled = canceled_order(market_bytes(), ACCOUNT_ID, oid);
+        let self_matched = filled_maker_orders(market_bytes(), &[entry()]);
+        for (request, name, removal) in [
+            (
+                OrderRequest::Cancel(cancel("bid", Some(oid))),
+                "CanceledOrder",
+                &canceled,
+            ),
+            (
+                replace("bid", oid, submit("new", Side::Buy, 1.34, 10.0)),
+                "CanceledOrder",
+                &canceled,
+            ),
+            (
+                OrderRequest::Submit(submit("new", Side::Sell, 1.35, 10.0)),
+                "FilledMakerOrders",
+                &self_matched,
+            ),
+        ] {
+            let mut adapter = adapter();
+            resting_bid(&mut adapter, "bid", oid);
+            let batch = built(&mut adapter, &[request]);
+            let outcome = execution(vec![
+                event(&deployment, name, removal.clone()),
+                event(&deployment, "PostedOrder", posted(900, FIRST_CLIENT_ID + 1)),
+            ]);
+            adapter.executed(&batch, &outcome, TS).unwrap();
+
+            let partial_fill = MakerEntry {
+                taker_account_id: 99,
+                filled_size: 4_000_000_000,
+                remaining_size: 6_000_000_000,
+                canceled_size: 0,
+                cancelation_reason: None,
+                ..entry()
+            };
+            let contents = filled_maker_orders(market_bytes(), &[partial_fill]);
+            let events = adapter
+                .decode_checkpoint_maker_events("taker-tx", 0, &contents, TS)
+                .unwrap();
+            assert!(
+                matches!(
+                    events.as_slice(),
+                    [OrderEvent::Filled { internal_order_id, quantity: 4.0, left_book: false, .. }]
+                        if internal_order_id.as_str() == "bid"
+                ),
+                "{:?}: {events:?}",
+                batch.legs
+            );
+            // The checkpoint's copy of our own transaction, already answered.
+            if name == "CanceledOrder" {
+                let event = adapter.decode_checkpoint_cancel_event("own-tx", removal, TS);
+                assert_eq!(event, Ok(None));
+            } else {
+                let events = adapter.decode_checkpoint_maker_events("own-tx", 0, removal, TS);
+                assert_eq!(events, Ok(vec![]));
+            }
+            assert!(adapter.ended_orders.is_empty());
+        }
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use crate::book_pricing::BookPricingCache;
-use crate::own_orders::OwnRestingOrders;
+use crate::own_orders::{AdjustedBook, OwnRestingOrders};
 use monte_core::{InstrumentId, Side, SignalId};
 use monte_feed::Feed;
 use std::cell::RefCell;
@@ -98,6 +98,9 @@ impl Dependency {
 pub struct SignalContext {
     signal_indices: SignalIndices,
     snapshots: Vec<SignalSnapshot>,
+    // Dense numeric view for repeated dependency reads. NaN represents
+    // invalid or nonnumeric values and never escapes to a valid output.
+    pub(super) numeric: Vec<f64>,
     /// Timestamp of the event the graph is responding to: a market data
     /// packet, a time-clock event, or a signal sampling clock tick; never the
     /// wall clock. It holds one value from a packet's first update through its
@@ -110,6 +113,7 @@ pub struct SignalContext {
     // Identical prints can arrive within a packet, even without an intervening
     // dependency propagation. Give each feed callback dispatch its own identity.
     pub(crate) feed_event_id: u64,
+    pub(crate) adjusted_books: BTreeMap<InstrumentId, AdjustedBook>,
     /// This strategy's orders the venue's book shows, by instrument; see
     /// `SignalGraph::set_own_resting_orders`. Empty outside a live strategy.
     own_resting_orders: BTreeMap<InstrumentId, OwnRestingOrders>,
@@ -121,9 +125,11 @@ impl Clone for SignalContext {
         Self {
             signal_indices: self.signal_indices.clone(),
             snapshots: self.snapshots.clone(),
+            numeric: self.numeric.clone(),
             now_ns: self.now_ns,
             propagation_id: self.propagation_id,
             feed_event_id: self.feed_event_id,
+            adjusted_books: self.adjusted_books.clone(),
             own_resting_orders: self.own_resting_orders.clone(),
             book_pricing_cache: RefCell::new(BookPricingCache::default()),
         }
@@ -134,10 +140,12 @@ impl SignalContext {
     pub(crate) fn new(signal_indices: SignalIndices, snapshots: Vec<SignalSnapshot>) -> Self {
         Self {
             signal_indices,
+            numeric: snapshots.iter().map(Self::numeric_value).collect(),
             snapshots,
             now_ns: 0,
             propagation_id: 0,
             feed_event_id: 0,
+            adjusted_books: BTreeMap::new(),
             own_resting_orders: BTreeMap::new(),
             book_pricing_cache: RefCell::new(BookPricingCache::default()),
         }
@@ -145,6 +153,18 @@ impl SignalContext {
 
     pub(crate) fn advance_feed_event_id(&mut self) {
         self.feed_event_id = self.feed_event_id.wrapping_add(1);
+    }
+
+    /// Identifies a feed callback dispatch within this graph. Subscribers to
+    /// the same dispatch see the same ID, even when timestamps repeat across events.
+    pub fn feed_event_id(&self) -> u64 {
+        self.feed_event_id
+    }
+
+    fn capture_book(&mut self, feed: &Feed) {
+        if let Some(book) = self.adjusted_books.get_mut(feed.instrument()) {
+            book.capture(feed, self.own_resting_orders.get(feed.instrument()));
+        }
     }
 
     pub fn now_ns(&self) -> u64 {
@@ -179,6 +199,9 @@ impl SignalContext {
         if current.map_or(orders.is_empty(), |current| *current == orders) {
             return false;
         }
+        if let Some(book) = self.adjusted_books.get_mut(instrument) {
+            book.refresh(Some(&orders));
+        }
         if orders.is_empty() {
             self.own_resting_orders.remove(instrument);
         } else {
@@ -194,7 +217,25 @@ impl SignalContext {
             "valid signal snapshot at index {index} has non-finite value: {:?}",
             snapshot.value
         );
+        self.numeric[index] = Self::numeric_value(&snapshot);
         self.snapshots[index] = snapshot;
+    }
+
+    pub(super) fn restore_numeric(&mut self, index: usize) {
+        self.numeric[index] = Self::numeric_value(&self.snapshots[index]);
+    }
+
+    fn numeric_value(snapshot: &SignalSnapshot) -> f64 {
+        if snapshot.is_valid {
+            snapshot.value.as_f64().unwrap_or(f64::NAN)
+        } else {
+            f64::NAN
+        }
+    }
+
+    #[inline]
+    pub(crate) fn numeric_or_nan(&self, dependency: &Dependency) -> f64 {
+        self.numeric[dependency.index]
     }
 
     pub fn snapshot(&self, id: &SignalId) -> Option<&SignalSnapshot> {
@@ -228,8 +269,8 @@ impl SignalContext {
 
     /// The dependency's numeric value if it is valid and finite, else `None`.
     pub fn valid_finite_number(&self, dependency: &Dependency) -> Option<f64> {
-        self.valid_number(dependency)
-            .filter(|value| value.is_finite())
+        let value = self.numeric_or_nan(dependency);
+        value.is_finite().then_some(value)
     }
 
     pub fn number(&self, id: &SignalId) -> Option<f64> {
@@ -243,8 +284,13 @@ impl SignalContext {
             .unwrap_or(false)
     }
 
-    pub(crate) fn clear_book_pricing_cache(&self) {
-        self.book_pricing_cache.borrow_mut().clear();
+    #[inline]
+    pub(crate) fn prepare_book_update(&mut self, feed: &Feed) {
+        self.book_pricing_cache.get_mut().clear();
+        // Keep the instrument lookup off the path for graphs that read only the feed.
+        if !self.adjusted_books.is_empty() {
+            self.capture_book(feed);
+        }
     }
 
     pub fn price_for_size(
@@ -298,5 +344,40 @@ impl SignalContext {
         self.book_pricing_cache
             .borrow_mut()
             .price_for_resting_quantity(feed, resting_side, levels, max_size, max_depth_bps)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numeric_reads_match_snapshots_across_updates_and_clones() {
+        let mut input = Dependency::new("test".into());
+        let mut ctx = SignalContext::new(
+            [(input.id.clone(), 0)].into_iter().collect(),
+            vec![SignalSnapshot {
+                value: SignalValue::Integer(42),
+                is_valid: true,
+            }],
+        );
+        input.resolve(&ctx);
+        let original = ctx.clone();
+        for (value, is_valid) in [
+            (SignalValue::Text("missing".into()), true),
+            (SignalValue::Number(1.0), false),
+            (SignalValue::Number(f64::NAN), false),
+            (SignalValue::Integer(i128::MAX), true),
+            (SignalValue::Number(-0.0), true),
+        ] {
+            ctx.update_snapshot(0, SignalSnapshot { value, is_valid });
+            assert_eq!(
+                ctx.valid_finite_number(&input).map(f64::to_bits),
+                ctx.valid_number(&input)
+                    .filter(|n| n.is_finite())
+                    .map(f64::to_bits)
+            );
+        }
+        assert_eq!(original.valid_finite_number(&input), Some(42.0));
     }
 }

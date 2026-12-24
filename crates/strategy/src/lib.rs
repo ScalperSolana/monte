@@ -4,6 +4,8 @@ mod cancel_recovery;
 pub mod engine;
 mod feed_indices;
 mod flat;
+mod hold;
+pub use hold::{TradingHold, TradingHoldError};
 mod order_minimum;
 mod price_collar;
 #[cfg(feature = "profiling")]
@@ -13,11 +15,14 @@ pub mod runner;
 pub mod runtime;
 pub mod state;
 mod submit_reject_policy;
+mod valuation_batch;
+pub use valuation_batch::ValuationBatch;
 
 use monte_core::{InstrumentId, SignalId};
 pub use monte_engine::*;
 pub use cancel_identifier::{cancel_identifier_for_exchange, cancel_identifier_for_instrument};
 pub use engine::*;
+pub use feed_indices::TradedBookPrices;
 pub use order_minimum::OrderMinimumNotice;
 #[cfg(feature = "profiling")]
 pub use profile::StrategyEngineProfile;

@@ -513,6 +513,38 @@ fn hyperliquid_distinct_api_wallets_cannot_share_a_vault_balance() {
     assert!(!error.contains("nonce"), "{error}");
 }
 
+/// A Lighter API key is 40 bytes and has no Ethereum address. Beside another
+/// venue it starts, and two venues signing with one key are still refused.
+#[test]
+fn a_lighter_venue_runs_beside_another_but_not_on_the_same_api_key() {
+    use serde_json::json;
+    // Names only this test reads.
+    unsafe {
+        std::env::set_var("MULTI_VENUE_LIGHTER_TEST_EVM", format!("0x{:064x}", 7));
+        std::env::set_var("MULTI_VENUE_LIGHTER_TEST_KEY_A", "07".repeat(40));
+        std::env::set_var("MULTI_VENUE_LIGHTER_TEST_KEY_B", "07".repeat(40));
+    }
+    let lighter = |coin: &str, market_index: i64, env: &str| {
+        json!({"type": "Lighter", "instrument": format!("LIGHTER.{coin}USDCP"), "tick_size": 0.1,
+               "market_index": market_index, "account_index": 7, "api_key_index": 5,
+               "private_key_env": format!("MULTI_VENUE_LIGHTER_TEST_{env}")})
+    };
+    let json = two_venue_config_json()
+        .replace("KURU2_PRIVATE_KEY", "MULTI_VENUE_LIGHTER_TEST_EVM")
+        .replace(CRYSTAL, "LIGHTER.BTCUSDCP")
+        .replace(r#""modify""#, r#""cancel_and_submit""#);
+    let mut config: serde_json::Value = serde_json::from_str(&json).unwrap();
+    config["venues"][1] = lighter("BTC", 1, "KEY_A");
+    refuse_shared_signers(&RuntimeConfig::from_json(&config.to_string()).unwrap()).unwrap();
+
+    let json = config.to_string().replace(KURU2, "LIGHTER.ETHUSDCP");
+    let mut config: serde_json::Value = serde_json::from_str(&json).unwrap();
+    config["venues"][0] = lighter("ETH", 0, "KEY_B");
+    let config = RuntimeConfig::from_json(&config.to_string()).unwrap();
+    let error = refuse_shared_signers(&config).unwrap_err().to_string();
+    assert!(error.contains("sign with the same key"), "{error}");
+}
+
 /// Two Bitget perpetuals of one strategy whose API keys trade `uids`, on a fake
 /// REST API that names each key's account and keeps every request line.
 fn two_bitget_venues(uids: [&'static str; 2]) -> (RuntimeConfig, Arc<Mutex<Vec<String>>>) {
@@ -729,7 +761,7 @@ fn worker_venue_runs_shutdown_sweep_when_cancels_outlast_grace() {
             next_tx: 0,
             place_confirmed: false,
         },
-        params,
+        params.clone(),
     )
     .unwrap()
     .with_fatal_sweep(Box::new(move |_| {
@@ -866,36 +898,15 @@ fn worker_venue_runs_shutdown_sweep_when_cancels_outlast_grace() {
     // Clean shutdown with zero open orders does not invoke the Worker fatal sweep.
     let clean_sweeps = Arc::new(AtomicUsize::new(0));
     let clean_sweeps_hook = Arc::clone(&clean_sweeps);
-    let clean_params = ClmmPoolParams {
-        instrument: InstrumentId::from(UNIV4_INST),
-        chain_id: 143,
-        target: ClmmTarget::V4 {
-            pool_manager: POOL_MANAGER,
-            key: PoolKey {
-                currency0: [0; 20],
-                currency1: [0x44; 20],
-                fee: 500,
-                tick_spacing: 10,
-                hooks: [0; 20],
-            },
-        },
-        executor: EXECUTOR,
-        base_decimals: 18,
-        quote_decimals: 6,
-        fee_pips: 500,
-        tick_spacing: 10,
-        range_tick_spacings: 1,
-        inverted: false,
-    };
     let clean_clmm = ClmmExecutionVenue::new(
         SlowCancelTransport {
-            pool_hash_hex: clean_params.target.pool_key_hash_hex(),
+            pool_hash_hex: params.target.pool_key_hash_hex(),
             sent: Arc::new(Mutex::new(Vec::new())),
             receipts: Vec::new(),
             next_tx: 0,
             place_confirmed: false,
         },
-        clean_params,
+        params.clone(),
     )
     .unwrap()
     .with_fatal_sweep(Box::new(move |_| {
@@ -938,36 +949,15 @@ fn worker_venue_runs_shutdown_sweep_when_cancels_outlast_grace() {
     // A panic shutdown still sweeps healthy Worker venues even with zero tracked open orders.
     let panic_sweeps = Arc::new(AtomicUsize::new(0));
     let panic_sweeps_hook = Arc::clone(&panic_sweeps);
-    let panic_params = ClmmPoolParams {
-        instrument: InstrumentId::from(UNIV4_INST),
-        chain_id: 143,
-        target: ClmmTarget::V4 {
-            pool_manager: POOL_MANAGER,
-            key: PoolKey {
-                currency0: [0; 20],
-                currency1: [0x44; 20],
-                fee: 500,
-                tick_spacing: 10,
-                hooks: [0; 20],
-            },
-        },
-        executor: EXECUTOR,
-        base_decimals: 18,
-        quote_decimals: 6,
-        fee_pips: 500,
-        tick_spacing: 10,
-        range_tick_spacings: 1,
-        inverted: false,
-    };
     let panic_clmm = ClmmExecutionVenue::new(
         SlowCancelTransport {
-            pool_hash_hex: panic_params.target.pool_key_hash_hex(),
+            pool_hash_hex: params.target.pool_key_hash_hex(),
             sent: Arc::new(Mutex::new(Vec::new())),
             receipts: Vec::new(),
             next_tx: 0,
             place_confirmed: false,
         },
-        panic_params,
+        params.clone(),
     )
     .unwrap()
     .with_fatal_sweep(Box::new(move |_| {
@@ -1022,28 +1012,7 @@ fn worker_venue_runs_shutdown_sweep_when_cancels_outlast_grace() {
 
     let fatal_sweeps = Arc::new(AtomicUsize::new(0));
     let fatal_sweeps_hook = Arc::clone(&fatal_sweeps);
-    let fatal_params = ClmmPoolParams {
-        instrument: InstrumentId::from(UNIV4_INST),
-        chain_id: 143,
-        target: ClmmTarget::V4 {
-            pool_manager: POOL_MANAGER,
-            key: PoolKey {
-                currency0: [0; 20],
-                currency1: [0x44; 20],
-                fee: 500,
-                tick_spacing: 10,
-                hooks: [0; 20],
-            },
-        },
-        executor: EXECUTOR,
-        base_decimals: 18,
-        quote_decimals: 6,
-        fee_pips: 500,
-        tick_spacing: 10,
-        range_tick_spacings: 1,
-        inverted: false,
-    };
-    let fatal_clmm = ClmmExecutionVenue::new(FailingPollTransport, fatal_params)
+    let fatal_clmm = ClmmExecutionVenue::new(FailingPollTransport, params)
         .unwrap()
         .with_fatal_sweep(Box::new(move |_| {
             fatal_sweeps_hook.fetch_add(1, Ordering::SeqCst);

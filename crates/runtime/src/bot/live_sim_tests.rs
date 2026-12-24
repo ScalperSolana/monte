@@ -152,6 +152,52 @@ fn feed_trade(
 }
 
 #[test]
+fn live_runtime_batches_actor_valuations_but_keeps_marks_eager() {
+    let _clock = SimulatedClock::install(BASE_NS);
+    let mut config: serde_json::Value =
+        serde_json::from_str(lighter_runtime_config_json()).unwrap();
+    let strategy = &mut config["strategy"];
+    strategy["signals"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "id": "LinearCombination:fair",
+            "type": "LinearCombination",
+            "signals": ["Microprice:mid"],
+            "weights": [1.0]
+        }));
+    strategy["actors"][0]["valuation"] = serde_json::json!("LinearCombination:fair");
+    let snapshot = |bid: f64| {
+        MarketDataUpdate::book_snapshot(BookSnapshot::new(
+            BASE_NS,
+            "LIGHTER.ETHUSDCP",
+            vec![FeedBookLevel::aggregate(bid, 5.0)],
+            vec![FeedBookLevel::aggregate(bid + 2.0, 5.0)],
+        ))
+    };
+    let fair = monte_core::SignalId::from("LinearCombination:fair");
+    for (mark, expected_updates) in [("Microprice:mid", 1), ("LinearCombination:fair", 2)] {
+        config["strategy"]["pnl_mark_signal"] = serde_json::json!(mark);
+        let mut runtime = build_sim_runtime(
+            &config.to_string(),
+            Some(r#"{"default_submit_latency_ms": 12, "default_cancel_latency_ms": 12}"#),
+        );
+        let data = &mut runtime.runner.engine.market_data;
+        let packet = MarketDataPacket::new(vec![snapshot(100.0), snapshot(101.0)]);
+        let notifications = data.on_packet_signal_notifications(packet);
+        assert_eq!(
+            notifications.iter().filter(|n| n.id == fair).count(),
+            expected_updates,
+            "PnL mark {mark}"
+        );
+        assert_eq!(
+            data.signal_graph.signal_value(&fair),
+            Some(monte_signals::SignalValue::Number(102.0))
+        );
+    }
+}
+
+#[test]
 fn submit_and_cancel_latencies_are_enforced() {
     let clock = SimulatedClock::install(BASE_NS);
     let mut runtime = build_sim_runtime(
@@ -915,6 +961,7 @@ fn backlog_recovery_snapshot_venue_gates_cancels_silence_empty_and_quiet_snapsho
         instrument: instrument.clone(),
         channel: "l2".to_owned(),
         market_type: None,
+        source_sequence: None,
         publisher_sequence: Some(seq),
         publisher_session_id: Some("sess-1".to_owned()),
         event_ts_ns: published_ns,
@@ -948,7 +995,21 @@ fn backlog_recovery_snapshot_venue_gates_cancels_silence_empty_and_quiet_snapsho
             .unwrap()
             .is_none()
     );
-    runtime.on_envelope(no_pub_env, BASE_NS).unwrap();
+    let cycles = runtime.on_envelope(no_pub_env, BASE_NS).unwrap();
+    let actions: Vec<_> = cycles
+        .iter()
+        .flat_map(|cycle| &cycle.action_records)
+        .collect();
+    assert!(!actions.is_empty());
+    for action in actions {
+        let trigger = action.market_data_trigger.as_ref().unwrap();
+        assert_eq!(trigger.exchange, "HYPERLIQUID");
+        assert_eq!(trigger.instrument, instrument);
+        assert_eq!(trigger.channel.as_deref(), Some("l2"));
+        assert_eq!(trigger.publisher_session_id.as_deref(), Some("sess-1"));
+        assert_eq!(trigger.publisher_sequence, Some(1));
+        assert_eq!(trigger.source_sequence, None);
+    }
     clock.advance_to(BASE_NS + 10 * MS);
     between_messages(&mut runtime, &comms, &mut stats).unwrap();
     assert!(runtime.runner.engine.feeds_valid());
@@ -962,7 +1023,14 @@ fn backlog_recovery_snapshot_venue_gates_cancels_silence_empty_and_quiet_snapsho
         .backlog_delivery_gate(&stale_env, stale_recv)
         .unwrap()
         .expect("stale envelope should be discarded and trigger recovery");
-    assert!(!cancel_cycles.is_empty());
+    assert_eq!(
+        cancel_cycles[0].action_records[0]
+            .market_data_trigger
+            .as_ref()
+            .unwrap()
+            .publisher_sequence,
+        Some(2)
+    );
     assert!(!runtime.runner.engine.feeds_valid());
     assert_eq!(runtime.backlog_recovery.episodes(), 1);
     assert_eq!(runtime.backlog_recovery.waiting_count(), 1);
@@ -1100,6 +1168,7 @@ fn backlog_recovery_incremental_venue_resumes_without_snapshot_and_handles_bound
         instrument: instrument.clone(),
         channel: "book".to_owned(),
         market_type: None,
+        source_sequence: None,
         publisher_sequence: Some(seq),
         publisher_session_id: Some("sess-1".to_owned()),
         event_ts_ns: Some(published_ns),
@@ -1303,6 +1372,7 @@ fn backlog_recovery_honors_feed_overrides_seeding_watermark_and_stale_age() {
         instrument: inst.clone(),
         channel: "bbo".to_owned(),
         market_type: None,
+        source_sequence: None,
         publisher_sequence: Some(seq),
         publisher_session_id: Some("sess-1".to_owned()),
         event_ts_ns: Some(published_ns),
@@ -1342,6 +1412,7 @@ fn backlog_recovery_honors_feed_overrides_seeding_watermark_and_stale_age() {
             instrument: lighter.clone(),
             channel: "book".to_owned(),
             market_type: None,
+            source_sequence: None,
             publisher_sequence: Some(1),
             publisher_session_id: Some("sess-1".to_owned()),
             event_ts_ns: Some(BASE_NS),

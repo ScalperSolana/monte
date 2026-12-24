@@ -131,7 +131,6 @@ Venues that resolve their own markets, and the entry each lists:
 | OKX | `{"inst_id": "BTC-USDT-SWAP"}` |
 | PENDLE | `{"chain_id": 143, "market_address": "0x...", "kind": "both" \| "pt" \| "yt"}`; named `PENDLE.<chain ID>.<PT\|YT>_<ASSET>_<DDMMMYYYY>_<ADDR6>` |
 | PENDLELOB | `{"chain_id": 143, "market_address": "0x...", "kind": "both" \| "pt" \| "yt", "precision_decimal": 3}`; named `PENDLELOB.<chain ID>.<PT\|YT>_<ASSET>_<DDMMMYYYY>_<ADDR6>` |
-| Phoenix | `{"symbol": "SOL"}` (as Phoenix spells it, e.g. `kBONK`); named `PHOENIX.<SYMBOL>USDCP` |
 | Polymarket | `{"token_id": "<clob_token_id>"}`; named `POLYMARKET.<SLUG>_<OUTCOME>_<HASH8>` |
 | QFEX | `{"symbol": "AAPL-USD"}` |
 | Kalshi | `{"category": "event", "ticker": "KXBTC-26DEC31-T100000"}` or `{"category": "perp", "ticker": "KXBTCPERP"}` |

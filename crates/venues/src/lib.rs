@@ -1,5 +1,6 @@
 pub mod aftermath_perps;
 mod asset_symbol;
+pub mod aster;
 pub mod atlas;
 pub mod based;
 pub mod binance;
@@ -26,6 +27,9 @@ pub mod kuru;
 pub mod kuru2;
 pub mod lighter;
 mod live_session;
+#[cfg(test)]
+mod recovery_conformance;
+mod recovery;
 mod market_rest;
 pub mod okx;
 pub mod ondo;
@@ -38,6 +42,7 @@ pub mod qfex;
 pub mod resting_at_startup;
 pub mod signing;
 pub mod slipstream;
+pub mod solana;
 pub mod strategy_key;
 pub mod sui;
 pub mod tardis;

@@ -26,26 +26,27 @@ refresh immediately from the cleaned `Feed`.
   reduction, and for `HELLOTRADE`, measured separately on BTC (see
   [HelloTrade](#hellotrade)), `KRAKEN`, measured on each of USDC/USD,
   BTC/USD and ETH/USD (see [Kraken](#kraken)), `CDC`, measured on BTC spot
-  and perpetual (see [CDC](#cdc)), `QFEX`, where real-time `trade` prints
+  and perpetual (see [CDC](#cdc)), and `QFEX`, where real-time `trade` prints
   arrive 167–497 ms before the next 500 ms pulsed `level2` snapshot (see
-  [QFEX](../venues/market-data/qfex.md#trades-and-book-alignment)), and
-  `PHOENIX`, where every `trades` print of a 30-minute capture arrived before
-  the first whole-book `l2Book` image at or past its `(slot, slotIndex)`, by
-  324–455 ms at the median, and replay of a 90-minute recording never put a
-  trade after an image that already showed it (see
-  [Phoenix Perpetuals](../venues/market-data/phoenix.md#trades-and-book-alignment)).
+  [QFEX](../venues/market-data/qfex.md#trades-and-book-alignment)).
 - **Sequence-gated** for `ATLAS` (`trades_lead_the_book: false`,
   `trades_lead_the_book_by_sequence: true`; see [ATLAS](#atlas)), where
   `tradeId` (`core:<seq>:<idx>`) shares `order_book`'s `updateId` sequence
   space, allowing the Engine to clean leading trades without double-subtracting
   book-first or `bbo`-first fills.
-- **Leave disabled** for `COINBASE`, `EXTENDED` (see
+- **Leave disabled** for `ASTER` (see
+  [Aster](../venues/market-data/aster.md#trades-and-book-alignment)),
+  `COINBASE`, `EXTENDED` (see
   [Extended](../venues/market-data/extended.md#trades-and-book-alignment)),
   `GATE` (see [Gate](../venues/market-data/gate.md#trades-and-book-alignment)),
   `HYPERLIQUID`, `KUCOIN` (see
   [KuCoin](../venues/market-data/kucoin.md#trades-and-book-alignment)),
   `PENDLELOB` (see
   [Pendle Limit Order Book](../venues/market-data/pendle-lob.md#trades-and-book-alignment)),
+  `PHOENIX` (live `trades` arrive ~378–428 ms before the ~500 ms `l2Book` image
+  that reflects them across 8,690 measured trades on 2026-12-22; see
+  [Level Venue Measurements](../concepts/simulator-fill-model/level-venue-measurements.md#phoenix-eternal);
+  local leading-trade subtraction is left disabled for now),
   `POLYMARKET` (see [Polymarket](#polymarket)), `TRAVIX` (unmeasured pending live
   production volume), and `UPBIT` (see [Upbit](#upbit)), where the observed
   relationship is less consistently a clean leading-trade pattern (or the book

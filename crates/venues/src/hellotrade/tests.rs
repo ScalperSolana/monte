@@ -6,7 +6,7 @@ use super::live::{
 };
 use super::orders::{CancelAction, HelloTradeOrders};
 use super::signing::{HelloTradeSigner, OrderFields};
-use crate::worker::VenueEvent;
+use crate::worker::{VenueEvent, wait_for_events};
 use monte_core::{ActorId, InstrumentId, OrderType, Side, TimeInForce, Timestamp};
 use monte_execution::{
     CancelOrderRequest, ExecutionVenue, FeeBps, FillLiquidity, OrderEvent, OrderRequest,
@@ -1058,22 +1058,6 @@ fn test_limits(settle: Duration) -> RecoveryLimits {
     }
 }
 
-fn wait_for(
-    venue: &mut impl ExecutionVenue,
-    mut done: impl FnMut(&[OrderEvent]) -> bool,
-) -> Vec<OrderEvent> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut events = Vec::new();
-    while Instant::now() < deadline {
-        events.extend(venue.poll());
-        if done(&events) {
-            return events;
-        }
-        thread::sleep(Duration::from_millis(2));
-    }
-    panic!("timed out; events so far: {events:?}");
-}
-
 /// Open the venue, place `o1`, and fill 0.005 of it; returns its trader order ID.
 fn trading_with_a_partial_fill(
     mock: &MockVenue,
@@ -1090,7 +1074,7 @@ fn trading_with_a_partial_fill(
     mock.send(json!({"type": "orderPlaced", "traderOrderId": id, "orderId": 9_001}));
     mock.send(report("Add", id, json!({})));
     mock.send(executed(id, "0.005", "0.01", 77));
-    let events = wait_for(&mut venue, |events| events.len() >= 2);
+    let events = wait_for_events(&mut venue, |events| events.len() >= 2);
     assert!(matches!(
         events.as_slice(),
         [OrderEvent::Accepted { .. }, OrderEvent::Filled { quantity, .. }] if *quantity == 0.005
@@ -1124,7 +1108,7 @@ fn the_live_venue_trades_and_replaces() {
     };
     mock.send(json!({"type": "orderPlaced", "traderOrderId": id, "orderId": 9_001}));
     mock.send(report("Add", id, json!({})));
-    wait_for(&mut venue, |events| !events.is_empty());
+    wait_for_events(&mut venue, |events| !events.is_empty());
     venue.replace(replace).unwrap();
     assert_eq!(mock.expect("cancelOrder")["traderOrderId"], id);
     assert!(mock.expect("placeOrder")["traderOrderId"].as_u64().unwrap() > id);
@@ -1136,7 +1120,6 @@ fn the_live_venue_trades_and_replaces() {
 /// nothing is sent for as soon as that is known.
 #[test]
 fn every_request_is_timed_sent_or_not() {
-    use crate::worker::wait_for_timings;
     let mock = MockVenue::start();
     let rest = RestMock::start();
     let mut venue = spawn_live_venue(live_config(&mock.url, &rest), signer()).unwrap();
@@ -1146,7 +1129,7 @@ fn every_request_is_timed_sent_or_not() {
         .submit(submit("o1", Side::Buy, 65000.5, 0.015))
         .unwrap();
     let id = mock.expect("placeOrder")["traderOrderId"].as_u64().unwrap();
-    assert_eq!(wait_for_timings(&mut venue, 1), [("o1".to_owned(), true)]);
+    crate::worker::assert_timings(&mut venue, [("o1", true)]);
 
     // Both cancels wait for o1's placement reply; two requests are refused.
     venue.cancel(cancel("o1", Side::Buy)).unwrap();
@@ -1155,21 +1138,12 @@ fn every_request_is_timed_sent_or_not() {
         .submit(submit("off-grid", Side::Buy, 65000.123456789, 0.015))
         .unwrap();
     venue.cancel(cancel("unknown", Side::Buy)).unwrap();
-    assert_eq!(
-        wait_for_timings(&mut venue, 2),
-        [
-            ("off-grid".to_owned(), false),
-            ("unknown".to_owned(), false)
-        ]
-    );
+    crate::worker::assert_timings(&mut venue, [("off-grid", false), ("unknown", false)]);
     // The reply sends the first cancel; the second adds nothing.
     mock.send(json!({"type": "orderPlaced", "traderOrderId": id, "orderId": 9_001}));
     mock.send(report("Add", id, json!({})));
     mock.expect("cancelOrder");
-    assert_eq!(
-        wait_for_timings(&mut venue, 2),
-        [("o1".to_owned(), true), ("o1".to_owned(), false)]
-    );
+    crate::worker::assert_timings(&mut venue, [("o1", true), ("o1", false)]);
 
     venue
         .submit(submit("o3", Side::Buy, 65000.5, 0.015))
@@ -1177,7 +1151,7 @@ fn every_request_is_timed_sent_or_not() {
     let id = mock.expect("placeOrder")["traderOrderId"].as_u64().unwrap();
     mock.send(json!({"type": "orderPlaced", "traderOrderId": id, "orderId": 9_002}));
     mock.send(report("Add", id, json!({})));
-    assert_eq!(wait_for_timings(&mut venue, 1), [("o3".to_owned(), true)]);
+    crate::worker::assert_timings(&mut venue, [("o3", true)]);
     venue
         .replace(monte_execution::ReplaceOrderRequest {
             cancel: cancel("o3", Side::Buy),
@@ -1185,7 +1159,7 @@ fn every_request_is_timed_sent_or_not() {
         })
         .unwrap();
     mock.expect("placeOrder");
-    assert_eq!(wait_for_timings(&mut venue, 1), [("o4".to_owned(), true)]);
+    crate::worker::assert_timings(&mut venue, [("o4", true)]);
 }
 
 /// Commands queued while reconnecting and drained by `try_recv()` at the end
@@ -1218,7 +1192,7 @@ fn commands_queued_during_recovery_are_timed() {
         .unwrap();
     mock.release_replies();
     mock.expect("cancelAll");
-    let settled = wait_for(&mut venue, |events| events.len() >= 2);
+    let settled = wait_for_events(&mut venue, |events| events.len() >= 2);
     assert!(
         settled.iter().any(|event| matches!(
             event,
@@ -1257,7 +1231,7 @@ fn a_lost_connection_reconnects_and_settles_the_missed_fills() {
     venue
         .submit(submit("o2", Side::Buy, 65000.0, 0.01))
         .unwrap();
-    let refused = wait_for(&mut venue, |events| !events.is_empty());
+    let refused = wait_for_events(&mut venue, |events| !events.is_empty());
     assert!(matches!(
         refused.as_slice(),
         [OrderEvent::Rejected { internal_order_id, reason, .. }]
@@ -1273,7 +1247,7 @@ fn a_lost_connection_reconnects_and_settles_the_missed_fills() {
         "historic/orders",
         json!({"orders": [history(id, "Cancelled", "0.01", "65000", "0")]}),
     );
-    let settled = wait_for(&mut venue, |events| events.len() >= 2);
+    let settled = wait_for_events(&mut venue, |events| events.len() >= 2);
     assert!(
         matches!(
             settled.as_slice(),
@@ -1361,7 +1335,7 @@ fn an_order_the_history_never_shows_ended_stops_the_venue() {
         assert!(Instant::now() < deadline, "the venue stayed healthy");
         thread::sleep(Duration::from_millis(2));
     };
-    assert!(error.message().contains("still shows"), "{error}");
+    assert!(error.message().contains("unresolved orders"), "{error}");
     // The recovery's cancel-all, then the fatal's own on a fresh session.
     mock.expect("cancelAll");
     mock.expect("cancelAll");
@@ -1396,7 +1370,7 @@ fn the_live_venue_sends_a_burst_at_once_and_cancels_on_drop() {
         "type": "error", "code": 4029, "message": "Rate limit exceeded",
         "traderOrderId": ids[24], "instrument": "BTC",
     }));
-    let events = wait_for(&mut venue, |events| !events.is_empty());
+    let events = wait_for_events(&mut venue, |events| !events.is_empty());
     assert!(matches!(
         events.as_slice(),
         [OrderEvent::Rejected { internal_order_id, reason, .. }]
@@ -1427,7 +1401,7 @@ fn shutdown_cancels_reach_the_live_venue_as_one_cancel_all() {
         mock.send(report("Add", id, json!({})));
         ids.push(id);
     }
-    wait_for(&mut venue, |events| events.len() == 2);
+    wait_for_events(&mut venue, |events| events.len() == 2);
 
     venue
         .send_shutdown_cancels(&[
@@ -1448,7 +1422,7 @@ fn shutdown_cancels_reach_the_live_venue_as_one_cancel_all() {
             json!({"cancelReason": "User requested"}),
         ));
     }
-    let events = wait_for(&mut venue, |events| events.len() == 2);
+    let events = wait_for_events(&mut venue, |events| events.len() == 2);
     assert!(
         events
             .iter()
@@ -2022,4 +1996,121 @@ fn an_order_on_another_instrument_stops_startup() {
     )
     .unwrap_err();
     assert!(error.message().contains("\"ETH\" order"), "{error:?}");
+}
+
+#[test]
+fn generated_native_recovery_history() {
+    use crate::recovery::{generated, native::Recovery};
+    for schedule in generated::schedules() {
+        let mut orders = orders();
+        let id = placed(&mut orders, "test");
+        let mut recovery = Recovery::new(
+            "HelloTrade",
+            tokio::time::Instant::now() + Duration::from_secs(10),
+            false,
+        )
+        .unwrap();
+        schedule.replay_cumulative(0.005, |page| {
+            if page.reconnect && !orders.ledger.settled() {
+                recovery.interrupt(page);
+            }
+            let mut published = vec![];
+            for trade in page.trades() {
+                let remaining = if trade == 1 { "0.01" } else { "0.005" };
+                published.extend(events(&mut orders, executed(id, "0.005", remaining, trade)));
+            }
+            for _ in page.cancellations() {
+                if orders.has_open_orders() {
+                    let row = history(id, "Cancelled", "0.01", "65000.5", "0");
+                    published.extend(orders.settle(id, &row, NOW).unwrap().unwrap());
+                }
+            }
+            (published, orders.ledger.settled())
+        });
+        assert!(recovery.live_orders_ready(&orders.ledger).unwrap());
+        assert!(
+            recovery
+                .position(
+                    Default::default(),
+                    Ok(1_000_000),
+                    orders.position(),
+                    false,
+                    |n| n.to_string()
+                )
+                .unwrap()
+        );
+        recovery.drained().unwrap();
+    }
+}
+
+#[test]
+fn history_cannot_erase_an_earlier_reported_fill() {
+    let mut orders = orders();
+    let id = placed(&mut orders, "test");
+    let active = history(id, "Active", "0.01", "65000.5", "0.005");
+    assert!(orders.settle(id, &active, NOW).unwrap().is_none());
+    let bad = history(id, "Cancelled", "0.005", "65000.5", "0");
+    assert!(orders.settle(id, &bad, NOW).is_err());
+    assert!(!orders.ledger.settled());
+    assert_eq!(orders.position(), 0);
+}
+
+#[test]
+fn final_match_waits_for_earlier_matches_and_retains_their_ids() {
+    let mut orders = orders();
+    let id = placed(&mut orders, "test");
+    let last = executed(id, "0.01", "0", 2);
+    let first = executed(id, "0.005", "0.01", 1);
+    assert!(matches!(
+        events(&mut orders, last.clone()).as_slice(),
+        [
+            OrderEvent::Accepted { .. },
+            OrderEvent::Filled {
+                left_book: false,
+                ..
+            }
+        ]
+    ));
+    assert!(!orders.ledger.settled());
+    assert!(matches!(
+        events(&mut orders, first.clone()).as_slice(),
+        [OrderEvent::Filled {
+            left_book: true,
+            ..
+        }]
+    ));
+    assert!(orders.ledger.settled());
+    assert!(events(&mut orders, last).is_empty());
+    assert!(events(&mut orders, first).is_empty());
+    assert!(
+        orders
+            .on_message(&executed(id, "0.005", "0", 3), NOW)
+            .is_err()
+    );
+    assert_eq!(orders.position(), 1_500_000);
+}
+
+#[test]
+fn history_covers_only_the_unidentified_quantity() {
+    let mut orders = orders();
+    let id = placed(&mut orders, "test");
+    events(&mut orders, executed(id, "0.005", "0.01", 1));
+    orders
+        .settle(id, &history(id, "Cancelled", "0.01", "65000.5", "0"), NOW)
+        .unwrap()
+        .unwrap();
+    for trade in [1, 2, 2] {
+        assert!(events(&mut orders, executed(id, "0.005", "0.005", trade)).is_empty());
+    }
+    assert!(
+        orders
+            .on_message(&executed(id, "0.01", "0", 2), NOW)
+            .is_err()
+    );
+    assert!(
+        orders
+            .on_message(&executed(id, "0.005", "0", 3), NOW)
+            .is_err()
+    );
+    assert_eq!(orders.position(), 1_000_000);
 }

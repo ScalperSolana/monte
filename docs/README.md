@@ -59,6 +59,7 @@ and process layout.
 | Crystal | [✓](venues/market-data/crystal.md) | [✓](venues/order-entry/crystal.md) | Monad | Spot | Order by order |
 | Aero Slipstream | [✓](venues/market-data/slipstream.md) |  | Base, Elysium | Spot (AMM) | Levels, drawn from each pool |
 | Aftermath Perps | [✓](venues/market-data/aftermath-perps.md) | [✓](venues/order-entry/aftermath-perps.md) | Sui | Perpetual | Order by order |
+| Aster | [✓](venues/market-data/aster.md) |  | Off-chain | Perpetual | Levels |
 | ATLAS | [✓](venues/market-data/atlas.md) | [✓](venues/order-entry/atlas.md) | Off-chain (Zero) | Spot, perpetual | Levels |
 | Based (Atlas) | [✓](venues/market-data/based.md) | [✓](venues/order-entry/based.md) | Off-chain (Zero) | Spot, perpetual | Levels |
 | Binance | [✓](venues/market-data/binance.md) | [✓](venues/order-entry/binance.md) | CEX | Spot, perpetual | Levels |
@@ -76,9 +77,9 @@ and process layout.
 | KuCoin | [✓](venues/market-data/kucoin.md) |  | CEX | Spot, perpetual | Levels |
 | Lighter | [✓](venues/market-data/lighter.md) | [✓](venues/order-entry/lighter.md) | Lighter | Perpetual | Levels |
 | OKX | [✓](venues/market-data/okx.md) | [✓](venues/order-entry/okx.md) | CEX | Spot, perpetual | Levels |
-| Pendle V2 AMM (PENDLE) | [✓](venues/market-data/pendle.md) |  | Monad | PT, YT (AMM) | Levels, drawn from each pool |
-| Pendle LOB | [✓](venues/market-data/pendle-lob.md) |  | Off-chain (Ethereum, Monad, HyperEVM, Base, Arbitrum One) | PT, YT (limit book) | Levels (images) |
-| Phoenix Perpetuals | [✓](venues/market-data/phoenix.md) |  | Solana | Perpetual | Levels (images) |
+| Pendle V2 AMM (PENDLE) | [✓](venues/market-data/pendle.md) |  | many | PT, YT (AMM) | Levels, drawn from each pool |
+| Pendle LOB | [✓](venues/market-data/pendle-lob.md) |  | Off-chain (many) | PT, YT (limit book) | Levels (images) |
+| Phoenix Eternal (PHOENIX) | [✓](venues/market-data/phoenix.md) | [✓](venues/order-entry/phoenix.md) | Solana | Perpetual | Levels (images) |
 | Polymarket | [✓](venues/market-data/polymarket.md) | [✓](venues/order-entry/polymarket.md) | Polygon | Prediction market | Levels |
 | Ondo Perps | [✓](venues/market-data/ondo.md) | [✓](venues/order-entry/ondo.md) | Off-chain | Perpetual | Levels |
 | QFEX | [✓](venues/market-data/qfex.md) | [✓](venues/order-entry/qfex.md) | Off-chain | Perpetual | Levels |

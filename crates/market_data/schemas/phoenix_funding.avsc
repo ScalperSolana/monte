@@ -68,7 +68,7 @@
       "name": "settlementMarkPrice",
       "type": ["null", "string"],
       "default": null,
-      "doc": "CumulativeStep only: the markPrice text of the last marketStatsV2 frame before the step, the mark Phoenix settled the hour at. Null when that frame arrived more than 5 s before the step frame (a stall), or when its mark is off the market's tick."
+      "doc": "CumulativeStep only: the markPrice text of the last marketStatsV2 frame before the step, the mark Phoenix settled the hour at. Null when that frame arrived more than 5 s before the step frame (a stall), or when its mark is malformed or off the market's tick."
     },
     {
       "name": "settlementMarkPriceTicks",
@@ -86,13 +86,13 @@
       "name": "markPriceAfter",
       "type": ["null", "string"],
       "default": null,
-      "doc": "CumulativeStep only: the markPrice text of the step frame itself, for audit."
+      "doc": "CumulativeStep only: the markPrice text of the step frame itself, for audit; null when it is malformed (not a positive JSON number)."
     },
     {
       "name": "oraclePrice",
       "type": ["null", "string"],
       "default": null,
-      "doc": "CumulativeStep only: the oraclePrice text of the frame before the step."
+      "doc": "CumulativeStep only: the oraclePrice text of the frame before the step; null when it is malformed (not a positive JSON number)."
     },
     {
       "name": "currentFundingRate",

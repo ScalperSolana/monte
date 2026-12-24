@@ -463,22 +463,8 @@ mod tests {
     #[test]
     fn samples_once_per_trade_and_holds_through_impulse_cleanup() {
         let configs = vec![
-            signal_config(
-                "TradeAttrImpulse:price",
-                "TradeAttrImpulse",
-                vec![
-                    ("instrument", Value::String("EX.A".to_owned())),
-                    ("attr", Value::String("price".to_owned())),
-                ],
-            ),
-            signal_config(
-                "TradeAttrImpulse:quantity",
-                "TradeAttrImpulse",
-                vec![
-                    ("instrument", Value::String("EX.A".to_owned())),
-                    ("attr", Value::String("quantity".to_owned())),
-                ],
-            ),
+            crate::test_support::trade_attr_input("price"),
+            crate::test_support::trade_attr_input("quantity"),
             signal_config(
                 "Expression:clock",
                 "Expression",
@@ -523,49 +509,12 @@ mod tests {
 
     #[test]
     fn validity_only_clock_tick_samples_bollinger_band() {
-        let mut configs = vec![
-            signal_config(
-                "Midpoint:a",
-                "Midpoint",
-                vec![("instrument", Value::String("EX.B".to_owned()))],
-            ),
-            signal_config(
-                "TradeAttrImpulse:qty",
-                "TradeAttrImpulse",
-                vec![
-                    ("instrument", Value::String("EX.A".to_owned())),
-                    ("attr", Value::String("quantity".to_owned())),
-                ],
-            ),
-            signal_config(
-                "Constant:one",
-                "Constant",
-                vec![("value", Value::from(1.0))],
-            ),
-            signal_config("Invalid:off", "Invalid", vec![]),
-            signal_config(
-                "Cond:clock",
-                "Cond",
-                vec![
-                    (
-                        "condition",
-                        Value::String("TradeAttrImpulse:qty".to_owned()),
-                    ),
-                    ("signal_if_true", Value::String("Constant:one".to_owned())),
-                    ("signal_if_false", Value::String("Invalid:off".to_owned())),
-                ],
-            ),
-            signal_config(
-                "Constant:length",
-                "Constant",
-                vec![("value", Value::from(3.0))],
-            ),
-            signal_config(
-                "Constant:num_std",
-                "Constant",
-                vec![("value", Value::from(2.0))],
-            ),
-        ];
+        let mut configs = crate::test_support::validity_clock_inputs();
+        configs.push(signal_config(
+            "Constant:num_std",
+            "Constant",
+            vec![("value", Value::from(2.0))],
+        ));
         configs.extend(
             OUTPUTS
                 .iter()
@@ -614,14 +563,7 @@ mod tests {
     #[test]
     fn after_packet_impulse_reset_does_not_double_sample_with_persistent_clock() {
         let mut configs = vec![
-            signal_config(
-                "TradeAttrImpulse:price",
-                "TradeAttrImpulse",
-                vec![
-                    ("instrument", Value::String("EX.A".to_owned())),
-                    ("attr", Value::String("price".to_owned())),
-                ],
-            ),
+            crate::test_support::trade_attr_input("price"),
             signal_config(
                 "Constant:clock",
                 "Constant",

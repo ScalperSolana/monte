@@ -239,6 +239,7 @@ impl Stamp {
 
 /// What a worker reports back to the strategy thread.
 pub(crate) struct WorkerOutput {
+    pub(crate) recovery: crate::recovery::Observer,
     events: Sender<TimedOrderEvent>,
     timings: Sender<TimedActionLifecycle>,
     venue_times: Sender<VenueTime>,
@@ -247,6 +248,20 @@ pub(crate) struct WorkerOutput {
 }
 
 impl WorkerOutput {
+    #[cfg(test)]
+    pub(crate) fn capture_events() -> (Self, Receiver<TimedOrderEvent>) {
+        let (events, rx) = mpsc::channel();
+        let output = Self {
+            recovery: Default::default(),
+            events,
+            timings: mpsc::channel().0,
+            venue_times: mpsc::channel().0,
+            fatal: mpsc::channel().0,
+            stopped: false,
+        };
+        (output, rx)
+    }
+
     /// Report `event`, stamped with now as the moment the venue's answer was
     /// seen: a sync send's return, a log poll's find, an API reply. A plain
     /// `OrderEvent` carries no venue time; see [`VenueEvent`].
@@ -273,6 +288,7 @@ impl WorkerOutput {
     }
 
     fn send_event(&self, event: VenueEvent, observed: Timestamp) {
+        self.recovery.record(&event.event);
         let timing = ResponseLifecycleTimestamps {
             answer_observed_ts: Some(observed),
             venue_ts: event.venue_ts,
@@ -472,6 +488,7 @@ impl WorkerVenue {
         let (venue_time_tx, venue_times) = mpsc::channel();
         let (fatal_tx, fatal) = mpsc::channel();
         let output = WorkerOutput {
+            recovery: Default::default(),
             events: event_tx.clone(),
             timings: timing_tx.clone(),
             venue_times: venue_time_tx,
@@ -504,12 +521,20 @@ impl WorkerVenue {
         self
     }
 
+    /// Start the final sweep for workers that report cleanup results.
+    /// Multi-venue shutdown signals every such worker before joining any.
+    pub fn request_verified_shutdown(&mut self) {
+        if self.verify_shutdown {
+            self.commands = None;
+        }
+    }
+
     /// Stop accepting commands and wait for the session's final account sweep.
     pub fn verify_shutdown(&mut self) -> Result<(), ExecutionError> {
         if !self.verify_shutdown {
             return Ok(());
         }
-        self.commands = None;
+        self.request_verified_shutdown();
         if let Some(worker) = self.worker.take() {
             worker
                 .join()
@@ -686,6 +711,24 @@ pub(crate) fn now_timestamp_ns() -> Timestamp {
         .min(u128::from(u64::MAX)) as u64
 }
 
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn wait_for_events(
+    venue: &mut impl ExecutionVenue,
+    mut done: impl FnMut(&[OrderEvent]) -> bool,
+) -> Vec<OrderEvent> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut events = Vec::new();
+    while std::time::Instant::now() < deadline {
+        events.extend(venue.poll());
+        if done(&events) {
+            return events;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    panic!("timed out; events so far: {events:?}");
+}
+
 /// Wait for `count` action timings from `venue`, and say for each whose it
 /// is and whether it was sent: with a start and a later answer, or with
 /// neither. Half a send fails the test.
@@ -719,6 +762,33 @@ pub(crate) fn wait_for_timings(
             (timed.internal_order_id.as_str().to_owned(), sent)
         })
         .collect()
+}
+
+/// Each request produces one timing, including locally rejected requests.
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn assert_timings<const N: usize>(
+    venue: &mut impl ExecutionVenue,
+    expected: [(&str, bool); N],
+) {
+    assert_eq!(
+        wait_for_timings(venue, N),
+        expected.map(|(id, sent)| (id.to_owned(), sent))
+    );
+}
+
+/// Independent requests may finish out of order. Keep duplicate IDs so that
+/// submitting and cancelling the same order still requires two timings.
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn assert_timings_unordered<const N: usize>(
+    venue: &mut impl ExecutionVenue,
+    mut expected: [(&str, bool); N],
+) {
+    let mut actual = wait_for_timings(venue, N);
+    actual.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(actual, expected.map(|(id, sent)| (id.to_owned(), sent)));
 }
 
 #[cfg(test)]
@@ -792,6 +862,31 @@ mod tests {
             [("ioc".to_owned(), false), ("child".to_owned(), false)]
         );
         venue.check_health().unwrap();
+    }
+
+    #[test]
+    fn verified_shutdown_can_signal_all_workers_before_joining() {
+        let (ready, wait) = mpsc::channel();
+        let mut workers: Vec<_> = (0..2)
+            .map(|_| {
+                let (commands, rx) = mpsc::sync_channel(1);
+                let ready = ready.clone();
+                WorkerVenue::spawn("Test", "test-sweep", commands, move |_| {
+                    assert!(rx.recv().is_err());
+                    ready.send(()).unwrap();
+                })
+                .unwrap()
+                .with_verified_shutdown()
+            })
+            .collect();
+        for worker in &mut workers {
+            worker.request_verified_shutdown();
+        }
+        for worker in &mut workers {
+            wait.recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+            worker.verify_shutdown().unwrap();
+        }
     }
 
     #[test]

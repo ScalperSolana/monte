@@ -63,16 +63,13 @@ struct App {
     /// Market indexes whose order book hit a nonce gap, to unsubscribe and
     /// resubscribe for a fresh `subscribed/order_book` snapshot.
     resubscribe: Vec<i64>,
-    min_event_timestamp_ns: i64,
     publisher: BestEffortNatsPublisher,
     publisher_session_id: String,
 }
 
 impl App {
     fn from_config(config: Config, schema: &'static Schema) -> Result<Self> {
-        let lookback_ns = config.initial_lookback.as_nanos().min(i64::MAX as u128) as i64;
         let recording_start_ns = now_timestamp_ns()?;
-        let min_event_timestamp_ns = recording_start_ns.saturating_sub(lookback_ns);
         let publisher = BestEffortNatsPublisher::from_env("lighter-market-data-writer");
         let publisher_session_id = new_publisher_session_id("lighter");
         let markets_by_index = config
@@ -102,6 +99,7 @@ impl App {
                         )?,
                         last_nonce: None,
                         consecutive_gaps: 0,
+                        min_trade_timestamp_ns: config.min_trade_timestamp_ns(recording_start_ns),
                         book_merger: LighterBookMerger::new(),
                     },
                 ))
@@ -117,7 +115,6 @@ impl App {
             schema,
             markets_by_index,
             resubscribe: Vec::new(),
-            min_event_timestamp_ns,
             publisher,
             publisher_session_id,
         })
@@ -365,6 +362,7 @@ impl App {
                 )?,
                 last_nonce: None,
                 consecutive_gaps: 0,
+                min_trade_timestamp_ns: config.min_trade_timestamp_ns(recording_start_ns),
                 book_merger: LighterBookMerger::new(),
             },
         );
@@ -638,14 +636,18 @@ impl App {
         let Some(market) = self.markets_by_index.get_mut(&market_index) else {
             return Ok(());
         };
+        let mut first = true;
         for trade in message.trades.into_iter().chain(message.liquidation_trades) {
             let timestamp_ns = trade
                 .transaction_time
                 .map(|value| timestamp_us_to_ns(VENUE, value))
                 .transpose()?
                 .unwrap_or(timestamp_ms_to_ns(VENUE, trade.timestamp)?);
-            if timestamp_ns < self.min_event_timestamp_ns {
+            if timestamp_ns < market.min_trade_timestamp_ns {
                 continue;
+            }
+            if first {
+                market.live.start_trade_batch(received_timestamp_ns);
             }
             market.append_event(LighterEvent {
                 timestamp_ns,
@@ -664,6 +666,8 @@ impl App {
                         .trade_id_str
                         .unwrap_or_else(|| trade.trade_id.to_string()),
                     extra: LighterTradeExtra {
+                        batch_start: std::mem::take(&mut first),
+                        trade_id: u64::try_from(trade.trade_id).ok(),
                         trade_type: trade.trade_type,
                         tx_hash: trade.tx_hash,
                         is_maker_ask: trade.is_maker_ask,
@@ -687,6 +691,8 @@ struct MarketRuntime {
     /// Last applied order-book `nonce`, or `None` while waiting for a snapshot.
     last_nonce: Option<i64>,
     consecutive_gaps: u32,
+    /// Older trades, sent on subscribing, are from before this market was recorded.
+    min_trade_timestamp_ns: i64,
     /// Merges per-nonce `ticker` BBO updates with 50 ms batched `order_book` deltas.
     book_merger: LighterBookMerger,
 }
@@ -738,6 +744,11 @@ struct Config {
 }
 
 impl Config {
+    fn min_trade_timestamp_ns(&self, recording_start_ns: i64) -> i64 {
+        let lookback_ns = self.initial_lookback.as_nanos().min(i64::MAX as u128) as i64;
+        recording_start_ns.saturating_sub(lookback_ns)
+    }
+
     /// The recorder's settings, with the definition of every market its
     /// recorded instruments file lists, looked up on `orderBooks`. The config
     /// watcher re-runs this whenever that file changes.
@@ -908,6 +919,8 @@ type LighterPayload = LevelPayload<LighterTradeExtra>;
 
 #[derive(Clone)]
 struct LighterTradeExtra {
+    batch_start: bool,
+    trade_id: Option<u64>,
     trade_type: String,
     tx_hash: String,
     is_maker_ask: bool,
@@ -939,6 +952,7 @@ impl TradeExtra for LighterTradeExtra {
                 "bidOrderId".to_string(),
                 optional_long_value(self.bid_order_id),
             ),
+            ("batchStart".to_string(), Value::Boolean(self.batch_start)),
         ]
     }
 
@@ -948,6 +962,8 @@ impl TradeExtra for LighterTradeExtra {
     ) -> Option<monte_feed::PublicTradeUpdate> {
         Some(monte_feed::PublicTradeUpdate::Lighter(
             monte_feed::LighterTradeUpdate {
+                trade_id: self.trade_id,
+                trade_type: Some(self.trade_type.clone()),
                 trade_update: trade,
                 tx_hash: crate::replay::parse_hex_bytes::<40>(&self.tx_hash),
                 is_maker_ask: Some(self.is_maker_ask),

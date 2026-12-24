@@ -1,27 +1,13 @@
-//! The writer of one market's side stream (`phoenix/funding/` or
-//! `phoenix/mark/`), and what the recorder does when it fails: that stream
-//! stops for that market, never the book, and never the market's other
-//! side stream.
-//!
-//! A failed writer (a write, a flush or a rotation returned an error) is
-//! dropped, and the market's stream is degraded: none of its rows are
-//! written, a warning is repeated every 5 minutes, and the exit report lists
-//! it. A fresh writer is opened after a back-off of 30 s doubling to a cap
-//! of 15 minutes, with its own first file starting when it opens, as after
-//! a restart; the caller starts the stream's rows again from there (funding
-//! breaks its chain, mark forgets the last row). The market stays degraded
-//! until the new writer has written a row. A failure in the run's last
-//! release or close is final: it is reported as such, and no new writer is
-//! tried.
-//!
-//! A run's last segment of each side stream ends where the feed stopped, as
-//! the events stream's does (see [`super::events_writer`]).
+//! One market's funding or mark writer. A write, flush or rotation
+//! failure affects only this stream. Reopen with exponential backoff
+//! and a fresh segment, then wait for the first successful write before
+//! declaring recovery. The caller resets the funding chain or the
+//! retained mark when the corresponding writer reopens.
 
 use super::config::MarketConfig;
-#[cfg(test)]
-use super::events_writer::slow_close;
 use super::events_writer::{FeedStop, close_at_feed_stop};
 use super::stats_coverage::{ALERT_EVERY, backoff};
+use super::writer_health::{WriterHealth, WriterProgress};
 use super::writer_spec;
 use crate::background_avro_writer::{BackgroundAvroWriter, BackgroundAvroWriterBackend};
 use crate::recorder_common::now_timestamp_ns;
@@ -37,20 +23,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::time::Instant;
 
-/// Stream directories whose writers fail every append, for tests.
-#[cfg(test)]
-pub(super) static FAILING: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
-
 /// When the writer thread writes a stream's rows through to its file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Flush {
-    /// As it appends each row: for a stream of a few rows an hour, which a
-    /// killed process would otherwise lose since its segment opened.
+    /// Flush each append on sparse streams so a crash cannot discard an
+    /// entire open segment's buffered rows.
     EveryRow,
-    /// At the first rotation check (once a second) at least this long after
-    /// the last flush, on the clock the checks carry: one Avro block per
-    /// flush, so a stream of about a row a second still compresses, and a
-    /// killed process loses about this long of rows.
+    /// Batch more frequent rows into a single Avro block for compression.
+    /// Flush on the first rotation check after the interval elapses.
     After(Duration),
 }
 
@@ -62,15 +42,13 @@ pub(super) trait StreamRow: Send + 'static {
     /// The writer thread's label in its own errors.
     const LABEL: &'static str;
     /// How the writer thread writes the stream's rows through, given the
-    /// run's timed flush interval (`PHOENIX_EVENTS_FLUSH_SECONDS`, None
-    /// when that is off).
+    /// configured flush interval, if any.
     fn flush(timed: Option<Duration>) -> Flush;
     fn received_ns(&self) -> i64;
     fn to_avro(&self) -> Value;
 }
 
-/// The backend on the writer thread: appends, and flushes as the stream's
-/// [`Flush`] says.
+/// Apply the stream's [`Flush`] policy on the background writer thread.
 struct Flushing {
     writer: RotatingAvroWriter,
     flush: Flush,
@@ -83,8 +61,8 @@ struct Flushing {
     /// The wall-clock time of the last flush, in nanoseconds; `i64::MIN`
     /// before the first.
     flushed_ns: i64,
-    #[cfg(test)]
-    dir: PathBuf,
+    /// What it has done, for the market's writer health.
+    progress: Arc<WriterProgress>,
 }
 
 impl Flushing {
@@ -93,17 +71,15 @@ impl Flushing {
         self.flushed_ns = now_ns;
         self.written
             .fetch_add(std::mem::take(&mut self.unflushed), Ordering::Relaxed);
+        self.progress.flushed();
         Ok(())
     }
 }
 
 impl BackgroundAvroWriterBackend for Flushing {
     fn append(&mut self, timestamp_ns: i64, value: Value) -> Result<()> {
-        #[cfg(test)]
-        if FAILING.lock().unwrap().contains(&self.dir) {
-            anyhow::bail!("injected write failure in {}", self.dir.display());
-        }
         self.writer.append(timestamp_ns, value)?;
+        self.progress.appended();
         self.last_row_ns = self.last_row_ns.max(Some(timestamp_ns));
         self.unflushed += 1;
         if self.flush == Flush::EveryRow {
@@ -113,12 +89,11 @@ impl BackgroundAvroWriterBackend for Flushing {
     }
 
     fn close(&mut self) -> Result<()> {
-        #[cfg(test)]
-        slow_close(&self.dir);
         close_at_feed_stop(&mut self.writer, &self.stop, self.last_row_ns)?;
         // Closing finalizes the file: its rows are written.
         self.written
             .fetch_add(std::mem::take(&mut self.unflushed), Ordering::Relaxed);
+        self.progress.flushed();
         Ok(())
     }
 
@@ -150,14 +125,12 @@ pub(super) struct StreamSpec {
 }
 
 impl StreamSpec {
-    /// A writer of `R`'s stream whose first file starts at
-    /// `recording_start_ns`, and the count of rows it has written.
-    fn spawn<R: StreamRow>(
+    fn backend<R: StreamRow>(
         &self,
         recording_start_ns: i64,
-    ) -> Result<(BackgroundAvroWriter, Arc<AtomicU64>)> {
-        let written = Arc::new(AtomicU64::new(0));
-        let backend = Flushing {
+        progress: Arc<WriterProgress>,
+    ) -> Flushing {
+        Flushing {
             writer: RotatingAvroWriter::new(writer_spec(
                 R::STREAM,
                 self.schema,
@@ -170,13 +143,24 @@ impl StreamSpec {
             flush: R::flush(self.timed_flush),
             stop: self.stop.clone(),
             last_row_ns: None,
-            written: Arc::clone(&written),
+            written: Arc::default(),
             unflushed: 0,
             // The first rows are flushed at the first check after them.
             flushed_ns: i64::MIN,
-            #[cfg(test)]
-            dir: self.data_dir.join(R::STREAM).join(&self.market.market_dir),
-        };
+            progress,
+        }
+    }
+
+    /// A writer of `R`'s stream whose first file starts at
+    /// `recording_start_ns`, reporting to `progress`, and the count of rows
+    /// it has written.
+    fn spawn<R: StreamRow>(
+        &self,
+        recording_start_ns: i64,
+        progress: Arc<WriterProgress>,
+    ) -> Result<(BackgroundAvroWriter, Arc<AtomicU64>)> {
+        let backend = self.backend::<R>(recording_start_ns, progress);
+        let written = Arc::clone(&backend.written);
         let writer = BackgroundAvroWriter::spawn(
             R::LABEL,
             format!("phoenix-{}-{}", R::STREAM, self.market.instrument_symbol),
@@ -201,11 +185,12 @@ pub(super) struct StreamWriter<R> {
     last_alert: Option<Instant>,
     last_error: String,
     failures: u64,
-    /// Wall-clock spans, in nanoseconds, in which the market's stream was
-    /// not recorded and that have ended.
+    /// From failure detection to confirmed recovery, in wall-clock nanoseconds.
     outages: Vec<(i64, i64)>,
-    /// The run is ending: a failure now is final, no new writer is tried.
+    /// End recovery when the feed stops.
     exiting: bool,
+    /// Whether it writes, for the market's health line.
+    pub(super) health: WriterHealth,
     row: PhantomData<fn(R)>,
 }
 
@@ -221,7 +206,8 @@ pub(super) struct Checked {
 
 impl<R: StreamRow> StreamWriter<R> {
     pub(super) fn open(spec: StreamSpec, recording_start_ns: i64) -> Result<Self> {
-        let (writer, written) = spec.spawn::<R>(recording_start_ns)?;
+        let health = WriterHealth::new(R::STREAM, Arc::default());
+        let (writer, written) = spec.spawn::<R>(recording_start_ns, health.progress())?;
         Ok(Self {
             spec,
             writer: Some(writer),
@@ -234,6 +220,7 @@ impl<R: StreamRow> StreamWriter<R> {
             failures: 0,
             outages: Vec::new(),
             exiting: false,
+            health,
             row: PhantomData,
         })
     }
@@ -253,6 +240,7 @@ impl<R: StreamRow> StreamWriter<R> {
         if let Some(writer) = &mut self.writer {
             for row in rows {
                 writer.hold(row.received_ns(), row.to_avro());
+                self.health.sent(1);
             }
         }
     }
@@ -273,16 +261,12 @@ impl<R: StreamRow> StreamWriter<R> {
         }
     }
 
-    /// The run is ending: the last release and the close follow, and a
-    /// failure in either is reported as final rather than retried.
+    /// Disable retries before the final release and close.
     pub(super) fn begin_exit(&mut self) {
         self.exiting = true;
     }
 
-    /// Close at the end of the run. A failure is only logged: the book's
-    /// writers close regardless. Closing waits for the writer, so a reopened
-    /// writer's last rows count toward ending the market's degraded state.
-    /// Returns the warning logged if closing failed.
+    /// Drain queued rows, check for recovery and report any final failure.
     pub(super) fn close(&mut self) -> Option<String> {
         let writer = self.writer.as_mut()?;
         match writer.close() {
@@ -307,8 +291,12 @@ impl<R: StreamRow> StreamWriter<R> {
         self.failed_at = None;
         self.reopens = 0;
         self.outages.push((since_ns, wall_ns));
+        self.health.resumed(format!(
+            "a new writer wrote its first rows after {}s",
+            now.saturating_duration_since(since).as_secs()
+        ));
         Some(format!(
-            "{VENUE} {}: {} writes resumed after {}s; no rows were written from {} to {}, which reads as a gap",
+            "{VENUE} {}: {} writes resumed after {}s (degraded from {} to {})",
             self.symbol(),
             R::STREAM,
             now.saturating_duration_since(since).as_secs(),
@@ -317,21 +305,20 @@ impl<R: StreamRow> StreamWriter<R> {
         ))
     }
 
-    /// The writer failed: drop it and stop the market's stream until it is
-    /// reopened, or for good once the run is ending. Returns the warning,
-    /// which it logs.
+    /// Drop a failed writer, log the failure and schedule a retry unless exiting.
     fn failed(&mut self, err: &anyhow::Error) -> String {
         let now = Instant::now();
         let wall_ns = now_timestamp_ns().unwrap_or_default();
         self.writer = None;
         self.failures += 1;
+        self.health.failed();
         self.last_error = format!("{err:#}");
         self.failed_at.get_or_insert((now, wall_ns));
         self.last_alert = Some(now);
         let line = if self.exiting {
             self.reopen_at = None;
             format!(
-                "{VENUE} {}: WARNING: {stream} writer failed while the run was ending; this market's last {stream} rows may not be written: {err:#}",
+                "{VENUE} {}: WARNING: {stream} writer failed at shutdown. The final rows may be missing. {err:#}",
                 self.symbol(),
                 stream = R::STREAM
             )
@@ -339,7 +326,7 @@ impl<R: StreamRow> StreamWriter<R> {
             let wait = backoff(self.reopens);
             self.reopen_at = Some(now + wait);
             format!(
-                "{VENUE} {}: WARNING: {stream} writer failed; {stream} is not recorded for this market (the book still is), trying a new writer in {}s: {err:#}",
+                "{VENUE} {}: WARNING: {stream} writer failed. Retrying in {}s. {err:#}",
                 self.symbol(),
                 wait.as_secs(),
                 stream = R::STREAM
@@ -360,16 +347,16 @@ impl<R: StreamRow> StreamWriter<R> {
         let Some((since, since_ns)) = self.failed_at else {
             return checked;
         };
-        if self.writer.is_none() && self.reopen_at.is_some_and(|at| at <= now) {
+        if !self.exiting && self.writer.is_none() && self.reopen_at.is_some_and(|at| at <= now) {
             self.reopens += 1;
-            match self.spec.spawn::<R>(wall_ns) {
+            match self.spec.spawn::<R>(wall_ns, self.health.progress()) {
                 Ok((writer, written)) => {
                     self.writer = Some(writer);
                     self.written = written;
                     self.reopen_at = None;
                     checked.reopened = true;
                     checked.log.push(format!(
-                        "{VENUE} {}: opened a new {} writer (try {}); the market stays degraded until it writes",
+                        "{VENUE} {}: opened a new {} writer (try {}). Waiting for a successful write",
                         self.symbol(),
                         R::STREAM,
                         self.reopens
@@ -386,7 +373,7 @@ impl<R: StreamRow> StreamWriter<R> {
         {
             self.last_alert = Some(now);
             checked.log.push(format!(
-                "{VENUE} {}: WARNING: {} still not recorded, since {} ({}s); {} writer failures, last: {}",
+                "{VENUE} {}: WARNING: {} degraded since {} ({}s). {} writer failures, last error {}",
                 self.symbol(),
                 R::STREAM,
                 utc(since_ns),
@@ -412,7 +399,7 @@ impl<R: StreamRow> StreamWriter<R> {
             spans.push(format!("{} until the end of the run", utc(since_ns)));
         }
         Some(format!(
-            "{VENUE} {}: {stream} writer failed {} times{}; {stream} not recorded from {}",
+            "{VENUE} {}: {stream} writer failed {} times{}. Degraded from {}",
             self.symbol(),
             self.failures,
             if self.degraded() {
@@ -431,4 +418,167 @@ fn utc(ns: i64) -> String {
     Utc.timestamp_nanos(ns)
         .format("%Y-%m-%dT%H:%M:%S%.3fZ")
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::phoenix::funding::{FundingRow, FundingTracker, StatsEntry};
+    use crate::phoenix::funding_writer::FundingWriter;
+    use crate::phoenix::mark::MarkRow;
+    use crate::phoenix::tests::units;
+    use crate::test_env::{segment_files, with_env};
+    use apache_avro::Reader;
+    use std::fs::{self, File};
+    use std::path::Path;
+    use std::sync::LazyLock;
+
+    const SECOND: i64 = 1_000_000_000;
+    const START: i64 = 1_800_000_000 * SECOND;
+    static FUNDING: LazyLock<Schema> = LazyLock::new(|| {
+        Schema::parse_str(include_str!("../../schemas/phoenix_funding.avsc")).unwrap()
+    });
+    static MARK: LazyLock<Schema> = LazyLock::new(|| {
+        Schema::parse_str(include_str!("../../schemas/phoenix_mark.avsc")).unwrap()
+    });
+
+    fn with_root(test: impl FnOnce(&Path)) {
+        with_env(&[("MARKET_DATA_SEGMENT_SPOOL", Some("none"))], || {
+            let dir = std::env::temp_dir().join(format!(
+                "phoenix-writer-{}-{}",
+                std::process::id(),
+                now_timestamp_ns().unwrap()
+            ));
+            fs::create_dir(&dir).unwrap();
+            test(&dir);
+            fs::remove_dir_all(dir).unwrap();
+        });
+    }
+
+    fn spec(dir: &Path, schema: &'static Schema, stop: &FeedStop) -> StreamSpec {
+        StreamSpec {
+            schema,
+            codec: Codec::Null,
+            data_dir: dir.to_owned(),
+            market: MarketConfig {
+                venue_symbol: "SOL".to_owned(),
+                instrument_symbol: "SOLUSDCP".to_owned(),
+                definition_json: "{}".to_owned(),
+                units: units("SOL"),
+            },
+            segment_duration: Some(Duration::from_secs(900)),
+            stop: stop.clone(),
+            timed_flush: Some(Duration::from_secs(15)),
+        }
+    }
+
+    fn seed(at: i64) -> FundingRow {
+        let entry = StatsEntry {
+            counter: 54_014,
+            venue_ns: at,
+            slot: Some(1),
+            slot_index: Some(0),
+            mark_price: None,
+            mark_price_slot: None,
+            oracle_price: None,
+        };
+        FundingTracker::new("SOL", units("SOL"))
+            .on_stats(&entry, at, at)
+            .unwrap()
+            .pop()
+            .unwrap()
+    }
+
+    fn mark(at: i64) -> MarkRow {
+        MarkRow {
+            received_ns: at,
+            venue_ns: at,
+            slot: Some(10),
+            slot_index: Some(1),
+            symbol: "SOL".to_owned(),
+            mark_price: "55.71".to_owned(),
+            mark_price_ticks: Some(5571),
+            mark_price_slot: Some(10),
+            oracle_price: None,
+            mid_price: None,
+            open_interest: None,
+        }
+    }
+
+    fn rows(path: &Path) -> usize {
+        Reader::new(File::open(path).unwrap())
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .len()
+    }
+
+    #[test]
+    fn stats_writers_flush_independently_and_close_at_the_feed_stop() {
+        with_root(|root| {
+            let stop = FeedStop::default();
+            let mut funding =
+                spec(root, &FUNDING, &stop).backend::<FundingRow>(START, Arc::default());
+            let mut marks = spec(root, &MARK, &stop).backend::<MarkRow>(START, Arc::default());
+            funding.append(START, seed(START).to_avro()).unwrap();
+            marks.append(START, mark(START).to_avro()).unwrap();
+            let funding_dir = root.join("funding/SOLUSDCP");
+            let mark_dir = root.join("mark/SOLUSDCP");
+            assert_eq!(rows(&segment_files(&funding_dir)[0]), 1);
+            assert_eq!(marks.written.load(Ordering::Relaxed), 0);
+            marks.close_expired(START + SECOND).unwrap();
+            let path = &segment_files(&mark_dir)[0];
+            assert_eq!(rows(path), 1);
+            let second = START + 2 * SECOND;
+            marks.append(second, mark(second).to_avro()).unwrap();
+            marks.close_expired(START + 15 * SECOND).unwrap();
+            assert_eq!(rows(path), 1);
+            marks.close_expired(START + 16 * SECOND).unwrap();
+            assert_eq!(rows(path), 2);
+            let end = START + 20 * SECOND;
+            stop.set(end);
+            funding.close().unwrap();
+            marks.close().unwrap();
+            for dir in [funding_dir, mark_dir] {
+                assert!(segment_files(&dir)[0].ends_with(format!("{START}_{end}.avro")));
+            }
+        });
+    }
+
+    #[test]
+    fn funding_recovers_only_after_a_new_row_and_keeps_the_last_row_inside_the_segment() {
+        with_root(|root| {
+            let stop = FeedStop::default();
+            let mut writer = FundingWriter::open(spec(root, &FUNDING, &stop), START).unwrap();
+            // Block directory creation on the actual writer thread. Closing
+            // waits for the append, so this needs no sleeps or test hooks.
+            let path = root.join("funding");
+            fs::write(&path, "obstruction").unwrap();
+            writer.hold([seed(START)]);
+            assert!(writer.close().is_some());
+            assert!(writer.degraded());
+            assert_eq!(writer.health.queued(), 0);
+            fs::remove_file(&path).unwrap();
+            let retry = writer.reopen_at.unwrap();
+            let reopened = START + 30 * SECOND;
+            assert!(
+                !writer
+                    .check(retry - Duration::from_nanos(1), reopened)
+                    .reopened
+            );
+            writer.hold([seed(reopened - 1)]);
+            assert!(writer.check(retry, reopened).reopened);
+            assert!(writer.degraded());
+            let last = reopened + SECOND;
+            writer.hold([seed(last)]);
+            writer.begin_exit();
+            stop.set(last);
+            assert_eq!(writer.close(), None);
+            assert!(!writer.degraded());
+            let files = segment_files(&path);
+            assert_eq!(files.len(), 1);
+            assert!(files[0].ends_with(format!("{reopened}_{}.avro", last + 1)));
+            assert_eq!(rows(&files[0]), 1);
+        });
+    }
 }

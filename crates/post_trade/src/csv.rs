@@ -46,6 +46,12 @@ pub(crate) const ACTIONS_CSV_HEADER: &[&str] = &[
     "best_ask_price",
     "best_ask_quantity",
     "post_only",
+    "trigger_exchange",
+    "trigger_instrument",
+    "trigger_channel",
+    "trigger_publisher_session_id",
+    "trigger_publisher_sequence",
+    "trigger_source_sequence",
 ];
 
 pub(crate) const RESPONSES_CSV_HEADER: &[&str] = &[
@@ -491,6 +497,7 @@ impl PostTradeCsvContext {
             .unwrap_or_else(|| action.clone());
         cancel.timestamp = action.timestamp;
         cancel.trigger_type = action.trigger_type;
+        cancel.market_data_trigger = action.market_data_trigger.clone();
         cancel.venue_order_id = action.venue_order_id.clone();
         self.record_cancel(raw_parent_id, cancel);
     }
@@ -610,7 +617,14 @@ pub(crate) fn write_action_csv_row(
     match record.post_only {
         Some(value) => row.field_bool(value),
         None => row.empty_field(),
-    }
+    }?;
+    let trigger = record.market_data_trigger.as_deref();
+    row.field_option_str(trigger.map(|t| t.exchange.as_str()))?;
+    row.field_option_str(trigger.map(|t| t.instrument.as_str()))?;
+    row.field_option_str(trigger.and_then(|t| t.channel.as_deref()))?;
+    row.field_option_str(trigger.and_then(|t| t.publisher_session_id.as_deref()))?;
+    row.field_option_u64(trigger.and_then(|t| t.publisher_sequence))?;
+    row.field_option_u64(trigger.and_then(|t| t.source_sequence))
 }
 
 fn write_action_lifecycle_timestamps(
@@ -886,6 +900,7 @@ fn trigger_type_text(trigger_type: ActionTriggerType) -> &'static str {
         ActionTriggerType::Shutdown => "shutdown",
         ActionTriggerType::StaleFeed => "stale_feed",
         ActionTriggerType::CrossedBook => "crossed_book",
+        ActionTriggerType::UnseededFeed => "unseeded_feed",
         ActionTriggerType::FeedGap => "feed_gap",
         ActionTriggerType::Funding => "funding",
         ActionTriggerType::PnlMarkResume => "pnl_mark_resume",
@@ -937,10 +952,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn streaming_csv_writer_writes_actions_and_order_responses() {
-        let mut writer = CsvPostTradeWriter::create_in_memory().unwrap();
-        let action = ActionRecord {
+    fn submit_action() -> ActionRecord {
+        ActionRecord {
             timestamp: 100,
             lifecycle_timestamps: ActionLifecycleTimestamps::default(),
             strategy_id: StrategyId::from("Strategy:s"),
@@ -950,6 +963,7 @@ mod tests {
             strategy_mode: RecordStrategyMode::Normal,
             action_type: ActionType::Submit,
             trigger_type: ActionTriggerType::MarketData,
+            market_data_trigger: None,
             internal_order_id: Some(InternalOrderId::from("Strategy:s|Quoter:q|buy|1")),
             venue_order_id: None,
             parent_internal_order_id: None,
@@ -971,7 +985,29 @@ mod tests {
                 best_ask_quantity: Some(20.0),
             },
             top_level_signals: Vec::new(),
-        };
+        }
+    }
+
+    fn accepted_response(
+        action: &ActionRecord,
+        bbo: Option<BboRecord>,
+        timing: ResponseLifecycleTimestamps,
+    ) -> PostTradeResponseRecord {
+        PostTradeResponseRecord::Accepted {
+            timestamp: 101,
+            prod_strategy_id: action.prod_strategy_id,
+            internal_order_id: action.internal_order_id.as_ref().unwrap().to_string(),
+            venue_order_id: "venue-1".to_owned(),
+            transaction_hash: Some("0xsubmit".to_owned()),
+            bbo,
+            timing,
+        }
+    }
+
+    #[test]
+    fn streaming_csv_writer_writes_actions_and_order_responses() {
+        let mut writer = CsvPostTradeWriter::create_in_memory().unwrap();
+        let action = submit_action();
 
         writer
             .write_record(PostTradeRecord::Action(action.clone()))
@@ -1052,11 +1088,16 @@ mod tests {
 
         let (actions, responses) = writer.into_strings();
         assert!(actions.contains("timestamp,source_event_ts,feed_receive_ts,packet_publish_ts"));
+        let post_only = ACTIONS_CSV_HEADER
+            .iter()
+            .position(|&col| col == "post_only")
+            .unwrap();
         let flags: Vec<_> = actions
             .lines()
-            .map(|line| line.rsplit(',').next().unwrap())
+            .map(|line| line.split(',').nth(post_only).unwrap())
             .collect();
         assert_eq!(flags, ["post_only", "false", "true", "false", ""]);
+        assert!(actions.lines().skip(1).all(|line| line.ends_with(",,,,,,")));
         assert!(actions.contains("100,,,,,,,,,,Strategy:s,42,Quoter:q,Quoter,normal,submit"));
         assert!(responses.contains("timestamp,answer_observed_ts,venue_ts,response_apply_ts"));
         assert!(
@@ -1093,6 +1134,7 @@ mod tests {
             strategy_mode: RecordStrategyMode::Normal,
             action_type: ActionType::Submit,
             trigger_type: ActionTriggerType::MarketData,
+            market_data_trigger: None,
             internal_order_id: Some(InternalOrderId::from(internal_order_id)),
             venue_order_id: None,
             parent_internal_order_id: None,
@@ -1155,57 +1197,22 @@ mod tests {
     #[test]
     fn response_csv_uses_explicit_response_bbo() {
         let mut writer = CsvPostTradeWriter::create_in_memory().unwrap();
-        let action = ActionRecord {
-            timestamp: 100,
-            lifecycle_timestamps: ActionLifecycleTimestamps::default(),
-            strategy_id: StrategyId::from("Strategy:s"),
-            prod_strategy_id: 42,
-            actor_id: ActorId::from("Quoter:q"),
-            actor_type: "Quoter".to_owned(),
-            strategy_mode: RecordStrategyMode::Normal,
-            action_type: ActionType::Submit,
-            trigger_type: ActionTriggerType::MarketData,
-            internal_order_id: Some(InternalOrderId::from("Strategy:s|Quoter:q|buy|1")),
-            venue_order_id: None,
-            parent_internal_order_id: None,
-            instrument: InstrumentId::from("KURU1.MONUSDC"),
-            side: Side::Buy,
-            price: Some(99.98),
-            quantity: Some(1000.0),
-            order_type: Some(OrderType::Limit),
-            time_in_force: Some(TimeInForce::Gtc),
-            post_only: Some(false),
-            position_instr: 0.0,
-            fair_value_signal_id: SignalId::from("Midpoint:fair"),
-            fair_value: 100.0,
-            fair_value_is_valid: true,
-            bbo: BboRecord {
-                best_bid_price: Some(99.0),
-                best_bid_quantity: Some(10.0),
-                best_ask_price: Some(101.0),
-                best_ask_quantity: Some(20.0),
-            },
-            top_level_signals: Vec::new(),
-        };
+        let action = submit_action();
 
         writer
             .write_record(PostTradeRecord::Action(action.clone()))
             .unwrap();
         writer
-            .write_response(&PostTradeResponseRecord::Accepted {
-                timestamp: 101,
-                prod_strategy_id: 42,
-                internal_order_id: action.internal_order_id.unwrap().to_string(),
-                venue_order_id: "venue-1".to_owned(),
-                transaction_hash: Some("0xsubmit".to_owned()),
-                bbo: Some(BboRecord {
+            .write_response(&accepted_response(
+                &action,
+                Some(BboRecord {
                     best_bid_price: Some(98.5),
                     best_bid_quantity: Some(9.0),
                     best_ask_price: Some(100.5),
                     best_ask_quantity: Some(19.0),
                 }),
-                timing: ResponseLifecycleTimestamps::default(),
-            })
+                ResponseLifecycleTimestamps::default(),
+            ))
             .unwrap();
 
         let (_actions, responses) = writer.into_strings();
@@ -1219,7 +1226,6 @@ mod tests {
     fn csv_writes_lifecycle_timestamps() {
         let mut writer = CsvPostTradeWriter::create_in_memory().unwrap();
         let action = ActionRecord {
-            timestamp: 100,
             lifecycle_timestamps: ActionLifecycleTimestamps {
                 source_event_ts: Some(1),
                 feed_receive_ts: Some(2),
@@ -1231,59 +1237,59 @@ mod tests {
                 send_done_ts: Some(8),
                 receipt_poll_start_ts: Some(9),
             },
-            strategy_id: StrategyId::from("Strategy:s"),
-            prod_strategy_id: 42,
-            actor_id: ActorId::from("Quoter:q"),
-            actor_type: "Quoter".to_owned(),
-            strategy_mode: RecordStrategyMode::Normal,
-            action_type: ActionType::Submit,
-            trigger_type: ActionTriggerType::MarketData,
-            internal_order_id: Some(InternalOrderId::from("Strategy:s|Quoter:q|buy|1")),
-            venue_order_id: None,
-            parent_internal_order_id: None,
-            instrument: InstrumentId::from("KURU1.MONUSDC"),
-            side: Side::Buy,
-            price: Some(99.98),
-            quantity: Some(1000.0),
-            order_type: Some(OrderType::Limit),
-            time_in_force: Some(TimeInForce::Gtc),
-            post_only: Some(false),
-            position_instr: 0.0,
-            fair_value_signal_id: SignalId::from("Midpoint:fair"),
-            fair_value: 100.0,
-            fair_value_is_valid: true,
-            bbo: BboRecord {
-                best_bid_price: Some(99.0),
-                best_bid_quantity: Some(10.0),
-                best_ask_price: Some(101.0),
-                best_ask_quantity: Some(20.0),
-            },
-            top_level_signals: Vec::new(),
+            market_data_trigger: Some(std::sync::Arc::new(crate::MarketDataTrigger {
+                exchange: "BINANCE".to_owned(),
+                instrument: InstrumentId::from("BINANCE.BTCUSDTP"),
+                channel: Some("bbo".into()),
+                publisher_session_id: Some("session,one".to_owned()),
+                publisher_sequence: Some(0),
+                source_sequence: Some(u64::MAX),
+            })),
+            ..submit_action()
         };
-        let internal_order_id = action.internal_order_id.clone().unwrap().to_string();
+        let mut json = serde_json::to_value(&action).unwrap();
+        assert_eq!(json["market_data_trigger"]["publisher_sequence"], 0);
+        assert_eq!(json["market_data_trigger"]["source_sequence"], u64::MAX);
+        assert_eq!(
+            serde_json::from_value::<ActionRecord>(json.clone()).unwrap(),
+            action
+        );
+        json.as_object_mut().unwrap().remove("market_data_trigger");
+        assert!(
+            serde_json::from_value::<ActionRecord>(json)
+                .unwrap()
+                .market_data_trigger
+                .is_none()
+        );
         writer
             .write_record(PostTradeRecord::Action(action.clone()))
             .unwrap();
         writer
-            .write_response(&PostTradeResponseRecord::Accepted {
-                timestamp: 101,
-                prod_strategy_id: 42,
-                internal_order_id,
-                venue_order_id: "venue-1".to_owned(),
-                transaction_hash: Some("0xsubmit".to_owned()),
-                bbo: None,
-                timing: ResponseLifecycleTimestamps {
+            .write_response(&accepted_response(
+                &action,
+                None,
+                ResponseLifecycleTimestamps {
                     answer_observed_ts: Some(10),
                     venue_ts: Some(11),
                     response_apply_ts: Some(12),
                     latest_market_data_source_ts_seen: Some(13),
                     latest_market_data_receive_ts_seen: Some(14),
                 },
-            })
+            ))
             .unwrap();
 
         let (actions, responses) = writer.into_strings();
         assert!(actions.contains("100,1,2,3,4,5,6,7,8,9,Strategy:s"));
+        assert!(actions.lines().next().unwrap().ends_with(
+            "trigger_exchange,trigger_instrument,trigger_channel,trigger_publisher_session_id,trigger_publisher_sequence,trigger_source_sequence"
+        ));
+        assert!(
+            actions
+                .lines()
+                .nth(1)
+                .unwrap()
+                .ends_with(r#",BINANCE,BINANCE.BTCUSDTP,bbo,"session,one",0,18446744073709551615"#)
+        );
         assert!(responses.contains("101,10,11,12,13,14,accepted"));
     }
 

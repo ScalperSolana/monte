@@ -6,7 +6,10 @@ use super::signing::{
 };
 use super::units::{TickRounding, parse_raw_atoms};
 use super::{MarketDefinition, MarketId, fetch_definitions};
+use crate::market_rest::get_json;
+use bigdecimal::{BigDecimal, RoundingMode};
 use monte_execution::RejectReason;
+use num_traits::ToPrimitive;
 use reqwest::{Client, Method, StatusCode};
 use serde::{Deserialize, Deserializer};
 use serde::de::DeserializeOwned;
@@ -33,6 +36,52 @@ pub struct PolymarketMarketInfo {
     pub definition: MarketDefinition,
     pub rounding: TickRounding,
     pub min_order_size: f64,
+}
+
+/// What a market charges its takers: `fd` in `GET /clob-markets/{condition_id}`,
+/// missing when it charges nothing. Trades also carry a `fee_rate_bps`, but
+/// that is deprecated and not the fee charged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
+pub struct TakerFeeCurve {
+    #[serde(rename = "r")]
+    pub rate: f64,
+    #[serde(rename = "e")]
+    pub exponent: f64,
+}
+
+impl TakerFeeCurve {
+    /// The fee on one fill in USDC, to the venue's five decimals. A buy pays
+    /// it on top, so it receives every share it bought.
+    pub(super) fn fee_quote(&self, price: &str, quantity: &str) -> Option<f64> {
+        if self.rate == 0.0 {
+            return Some(0.0);
+        }
+        // Use wire decimals before subtraction so complementary prices
+        // cannot land on opposite sides of a rounding tie.
+        let p = price.parse::<BigDecimal>().ok()?;
+        let quantity = quantity.parse::<BigDecimal>().ok()?;
+        let rate = self.rate.to_string().parse::<BigDecimal>().ok()?;
+        let base = &p * (BigDecimal::from(1) - &p).max(BigDecimal::default());
+        let curve = if self.exponent == 1.0 {
+            base
+        } else {
+            // Preserve support for non-linear exponents, including fractional powers.
+            base.to_f64()?
+                .powf(self.exponent)
+                .to_string()
+                .parse::<BigDecimal>()
+                .ok()?
+        };
+        (quantity * rate * curve)
+            .with_scale_round(5, RoundingMode::HalfUp)
+            .to_f64()
+    }
+}
+
+#[derive(Deserialize)]
+struct ClobMarketFees {
+    #[serde(default)]
+    fd: Option<TakerFeeCurve>,
 }
 
 /// Response from `POST /order`.
@@ -107,8 +156,6 @@ pub struct MakerOrderRecord {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub price: String,
     #[serde(default)]
-    pub fee_rate_bps: Option<String>,
-    #[serde(default)]
     pub side: Option<String>,
     #[serde(default)]
     pub owner: Option<String>,
@@ -130,8 +177,6 @@ pub struct TradeRecord {
     pub size: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub price: String,
-    #[serde(default)]
-    pub fee_rate_bps: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub status: String,
     #[serde(default)]
@@ -266,6 +311,12 @@ impl PolymarketRestClient {
             rounding,
             min_order_size,
         })
+    }
+
+    pub(super) async fn fetch_taker_fee(&self, condition_id: &str) -> Result<TakerFeeCurve, String> {
+        let url = format!("{}/clob-markets/{condition_id}", self.base_url);
+        let fees: ClobMarketFees = get_json(&self.http, "Polymarket", &url).await?;
+        Ok(fees.fd.unwrap_or_default())
     }
 
     /// `POST /order`
@@ -494,13 +545,23 @@ impl PolymarketRestClient {
         &self,
         heartbeat_id: Option<&str>,
     ) -> Result<HeartbeatResponse, RestError> {
-        let serialized = serde_json::to_string(&json!({ "heartbeat_id": heartbeat_id })).map_err(
-            |e| RestError {
-                status: None,
-                message: format!("failed to serialize heartbeat body: {e}"),
-            },
-        )?;
-        self.send_json(Method::POST, "/v1/heartbeats", None, Some(serialized))
+        let first = self.send_heartbeat(heartbeat_id.unwrap_or_default()).await;
+        match first {
+            Err(err) if err.status == Some(StatusCode::BAD_REQUEST) => {
+                // A lost response can leave the server one ID ahead. Sign a
+                // fresh request with the expected ID, retrying only once.
+                let Ok(expected) = serde_json::from_str::<HeartbeatResponse>(&err.message) else {
+                    return Err(err);
+                };
+                self.send_heartbeat(&expected.heartbeat_id).await
+            }
+            result => result,
+        }
+    }
+
+    async fn send_heartbeat(&self, id: &str) -> Result<HeartbeatResponse, RestError> {
+        let body = json!({ "heartbeat_id": id }).to_string();
+        self.send_json(Method::POST, "/v1/heartbeats", None, Some(body))
             .await
     }
 
@@ -564,7 +625,11 @@ impl PolymarketRestClient {
         if !status.is_success() {
             return Err(RestError {
                 status: Some(status),
-                message: extract_error_message(&text),
+                message: if path == "/v1/heartbeats" && status == StatusCode::BAD_REQUEST {
+                    text
+                } else {
+                    extract_error_message(&text)
+                },
             });
         }
         serde_json::from_str(&text).map_err(|e| RestError {
@@ -623,6 +688,14 @@ pub fn is_definitive_submit_reject(status: StatusCode, message: &str) -> bool {
             || lower == "service temporarily in post-only mode";
     }
     false
+}
+
+/// Whether the venue refused a FAK because it found nothing to match. The
+/// order filled nothing and is over, as an unmatched IOC is elsewhere.
+pub fn is_unmatched_fak(message: &str) -> bool {
+    message
+        .to_ascii_lowercase()
+        .contains("no orders found to match with fak order")
 }
 
 /// Map a Polymarket CLOB submit error message (and optional HTTP status) to a
@@ -700,6 +773,14 @@ pub fn classify_cancel_reject(status: Option<StatusCode>, message: &str) -> Reje
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn complementary_prices_round_the_same_half_unit_fee_up() {
+        let fee = TakerFeeCurve { rate: 0.05, exponent: 1.0 };
+        for price in ["0.23", "0.77"] {
+            assert_eq!(fee.fee_quote(price, "5"), Some(0.04428));
+        }
+    }
 
     #[test]
     fn classifies_polymarket_submit_and_cancel_rejects() {

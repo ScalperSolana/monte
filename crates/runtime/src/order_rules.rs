@@ -4,7 +4,7 @@
 //! Only venues whose rules are known exactly set them. Crystal sets none yet,
 //! which leaves its sizes as the strategy computes them.
 
-use monte_market_data::replay::units_per_step;
+use monte_market_data::replay::{size_units_for_step, units_per_step};
 use monte_strategy::OrderSizeRules;
 use monte_venues::hellotrade::Instrument as HelloTradeInstrument;
 use monte_venues::kuru::KuruOrderBookParams;
@@ -167,6 +167,26 @@ pub fn qfex_order_rules(
     )
 }
 
+/// Phoenix: whole base lots of `quantity_step`, and no minimum, matching
+/// what `recorded_size_rules` gives simulation. A lot larger than one base
+/// unit (a negative `baseLotsDecimals`) gives fewer than one unit per lot.
+pub fn phoenix_order_rules(
+    definition: &monte_venues::phoenix::MarketDefinition,
+) -> Result<OrderSizeRules, String> {
+    let step: f64 = definition
+        .quantity_step
+        .parse()
+        .map_err(|e| format!("invalid quantity_step {:?}: {e}", definition.quantity_step))?;
+    if !(step.is_finite() && step > 0.0) {
+        return Err(format!("quantity_step {step} is not a positive number"));
+    }
+    Ok(OrderSizeRules {
+        size_units: Some(units_per_step(step).unwrap_or(1.0 / step)),
+        min_notional: 0.0,
+        min_quantity: 0.0,
+    })
+}
+
 /// Kalshi: whole steps of `(0.01 or 1) * contract_size` and at least
 /// `min_order_size * contract_size` in base units, matching what
 /// `recorded_size_rules` gives simulation.
@@ -241,8 +261,8 @@ pub(crate) fn step_order_rules(
     let step: f64 = step_text
         .parse()
         .map_err(|e| format!("invalid {step_field} {step_text:?}: {e}"))?;
-    let size_units = units_per_step(step)
-        .ok_or_else(|| format!("{step_field} {step} is not one over a whole number"))?;
+    let size_units = size_units_for_step(step)
+        .ok_or_else(|| format!("{step_field} {step} is neither 1/N nor a whole number"))?;
     Ok(OrderSizeRules {
         size_units: Some(size_units),
         min_notional: minimum(min_notional),
@@ -332,6 +352,31 @@ mod tests {
         assert_eq!(live.size_units, recorded.size_units);
         assert_eq!(Some(live.min_quantity), recorded.min_quantity);
         assert_eq!(Some(live.min_notional), recorded.min_notional);
+    }
+
+    /// Low-priced perpetuals trade in steps above one: 1000PEPEUSDT in
+    /// hundreds.
+    #[test]
+    fn bybit_rules_take_a_step_above_one() {
+        let definition = |qty_step: &str| monte_venues::bybit::MarketDefinition {
+            schema_version: 2,
+            instrument: "BYBIT.1000PEPEUSDTP".to_owned(),
+            category: monte_venues::bybit::Category::Linear,
+            symbol: "1000PEPEUSDT".to_owned(),
+            base: "1000PEPE".to_owned(),
+            quote: "USDT".to_owned(),
+            tick_size: "0.0000010".to_owned(),
+            qty_step: qty_step.to_owned(),
+            min_order_qty: Some("100".to_owned()),
+            min_notional: Some("5".to_owned()),
+        };
+        let rules = bybit_order_rules(&definition("100")).unwrap();
+        assert_eq!(rules.min_quantity, 100.0);
+        assert!(rules.is_on_grid(1_200.0));
+        assert!(!rules.is_on_grid(1_250.0));
+        assert_eq!(rules.on_grid(1_250.0), 1_200.0);
+        assert_eq!(rules.on_grid(1_199.9999999999998), 1_200.0);
+        assert!(bybit_order_rules(&definition("0.3")).is_err());
     }
 
     /// The KURU2 cbBTC market: 1e8 size units and a minimum of 10,000,000

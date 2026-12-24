@@ -9,11 +9,11 @@
     {"name": "slot", "type": ["null", "long"], "default": null, "doc": "The frame's slot; null when the frame gave none."},
     {"name": "slotIndex", "type": ["null", "int"], "default": null, "doc": "The frame's slotIndex; null when the frame gave none."},
     {"name": "symbol", "type": "string", "doc": "Phoenix's market symbol, for example SOL."},
-    {"name": "markPrice", "type": "string", "doc": "markPrice as sent, USD per base unit."},
+    {"name": "markPrice", "type": "string", "doc": "markPrice as sent, USD per base unit. An entry whose markPrice is malformed (not a positive JSON number) writes no row."},
     {"name": "markPriceTicks", "type": ["null", "long"], "default": null, "doc": "markPrice in whole ticks of tickSize quote lots per base lot; null when it is off the market's tick."},
     {"name": "markPriceSlot", "type": ["null", "long"], "default": null, "doc": "The slot Phoenix computed the mark at; null when the entry gave none."},
-    {"name": "oraclePrice", "type": ["null", "string"], "default": null, "doc": "oraclePrice as sent, USD per base unit; null when the entry gave none."},
-    {"name": "midPrice", "type": ["null", "string"], "default": null, "doc": "midPrice as sent: the book's midpoint, USD per base unit, as of this row's entry; null when the entry gave none (Phoenix omits it when the book has no midpoint). Phoenix computes it as a float, so it can carry float noise such as 58.105000000000004, kept as sent."},
-    {"name": "openInterest", "type": ["null", "string"], "default": null, "doc": "openInterest as sent: the market's open interest in base units (for example SOL), as of this row's entry; null when the entry gave none."}
+    {"name": "oraclePrice", "type": ["null", "string"], "default": null, "doc": "oraclePrice as sent, USD per base unit; null when the entry gave none or a malformed one (not a positive JSON number)."},
+    {"name": "midPrice", "type": ["null", "string"], "default": null, "doc": "midPrice as sent: the book's midpoint, USD per base unit, as of this row's entry; null when the entry gave none (Phoenix omits it when the book has no midpoint) or a malformed one (not a positive JSON number). Phoenix computes it as a float, so it can carry float noise such as 58.105000000000004, kept as sent."},
+    {"name": "openInterest", "type": ["null", "string"], "default": null, "doc": "openInterest as sent: the market's open interest in base units (for example SOL), as of this row's entry; null when the entry gave none or a malformed one (not a non-negative JSON number)."}
   ]
 }

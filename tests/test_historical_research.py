@@ -11,6 +11,7 @@ import tarfile
 from tempfile import TemporaryDirectory
 import threading
 import unittest
+from unittest.mock import patch
 
 from monte.signal_sampling import BookSampler, SignalSamplingSpec
 from monte.signal_sampling.historical_research import (
@@ -454,7 +455,7 @@ class HistoricalResearchTests(unittest.TestCase):
                     shard_name = Path(argv[-1]).name
                     rows_by_shard = {
                         "shard-0000.csv": "timestamp,mid\n0,10\n3000000000,13\n4000000000,14\n",
-                        "shard-0001.csv": "timestamp,mid\n4000000000,24\n7000000000,27\n8000000000,28\n",
+                        "shard-0001.csv": "timestamp,mid\n3999999999,23\n4000000000,24\n7000000000,27\n8000000000,28\n",
                         "shard-0002.csv": "timestamp,mid\n8000000000,38\n9000000000,39\n10000000000,40\n",
                     }
                     Path(argv[-1]).write_text(rows_by_shard[shard_name], encoding="utf-8")
@@ -499,13 +500,13 @@ class HistoricalResearchTests(unittest.TestCase):
                     (
                         "coinbase_demo_shard_0001",
                         2_000_000_000,
-                        4_000_000_000,
+                        3_999_999_999,
                         9_000_000_000,
                     ),
                     (
                         "coinbase_demo_shard_0002",
                         6_000_000_000,
-                        8_000_000_000,
+                        7_999_999_999,
                         10_000_000_000,
                     ),
                 ],
@@ -861,6 +862,11 @@ class HistoricalResearchTests(unittest.TestCase):
             self.assertIn("strategy.json", uploaded_files)
             uploaded_spec = uploaded_files["simulation.json"]
             uploaded_strategy = uploaded_files["strategy.json"]
+            job_id = Path(uploaded_spec["strategy_path"]).parent.name
+            self.assertRegex(
+                job_id,
+                r"^simulation_KURU1\.MONUSDC_1782018000000000000_1782018300000000000_[0-9a-f]{15}$",
+            )
             self.assertNotIn("strategy", uploaded_spec)
             self.assertEqual(uploaded_strategy["actors"][0]["type"], "Quoter")
             self.assertEqual(uploaded_spec["market_data_root"], "/data/market_data/fal")
@@ -868,7 +874,7 @@ class HistoricalResearchTests(unittest.TestCase):
                 uploaded_spec["strategy_path"],
                 (
                     "/data/historical_outputs/"
-                    "simulation_KURU1.MONUSDC_1782018000000000000_1782018300000000000/"
+                    f"{job_id}/"
                     "strategy.json"
                 ),
             )
@@ -877,12 +883,12 @@ class HistoricalResearchTests(unittest.TestCase):
                 {
                     "fills_csv": (
                         "/data/historical_outputs/"
-                        "simulation_KURU1.MONUSDC_1782018000000000000_1782018300000000000/"
+                        f"{job_id}/"
                         "fills.csv"
                     ),
                     "states_csv": (
                         "/data/historical_outputs/"
-                        "simulation_KURU1.MONUSDC_1782018000000000000_1782018300000000000/"
+                        f"{job_id}/"
                         "states.csv"
                     ),
                 },
@@ -912,13 +918,93 @@ class HistoricalResearchTests(unittest.TestCase):
                 "MARKET_DATA_ROOT=/data/market_data/fal "
                 "target/release/strategy_simulation "
                 "--config /data/historical_outputs/"
-                "simulation_KURU1.MONUSDC_1782018000000000000_1782018300000000000/"
+                f"{job_id}/"
                 "simulation.json",
                 remote_run,
             )
             self.assertIn("summary.json", remote_run)
             self.assertIn("fills.csv states.csv summary.json", remote_run)
             self.assertIn("tar -czf", remote_run)
+
+    def test_simulations_of_one_window_get_their_own_remote_folders(self) -> None:
+        with TemporaryDirectory() as tmp:
+            strategy_path = Path(tmp) / "strategy.json"
+            case = {
+                "strategy_path": str(strategy_path),
+                "output": {"fills_csv": str(Path(tmp) / "fills.csv")},
+            }
+            spec = {
+                "simulator": {"instrument": "KURU1.MONUSDC"},
+                "instruments": ["KURU1.MONUSDC"],
+                "start_ns": 1782018000000000000,
+                "end_ns": 1782018300000000000,
+                "market_data_root": "/overridden",
+            }
+
+            def folder(
+                batch: bool, *, edge: int = 1, latency: int = 0, colo: str = "fal", **config
+            ) -> str:
+                strategy_path.write_text(json.dumps({"baseline_edge_bps": edge}))
+                client = RemoteHistoricalResearchClient(
+                    RemoteHistoricalResearchConfig(host="research", colo=colo, **config)
+                )
+                payload = {**spec, "order_latency_ns": latency}
+                with patch.object(client, "_upload_remote_files", side_effect=StopIteration) as upload:
+                    with self.assertRaises(StopIteration):
+                        if batch:
+                            payload["strategy_cases"] = [{"name": "test", **case}]
+                            client.run_simulation_batch(payload)
+                        else:
+                            client.run_simulation({**payload, **case})
+                return upload.call_args.args[1][0]
+
+            for batch in (False, True):
+                with self.subTest(batch=batch):
+                    baseline = folder(batch)
+                    self.assertEqual(baseline, folder(batch, market_data_root="/data/market_data/fal"))
+                    self.assertNotEqual(baseline, folder(batch, edge=25))
+                    self.assertNotEqual(baseline, folder(batch, latency=1))
+                    self.assertNotEqual(baseline, folder(batch, market_data_root="/other"))
+                    self.assertNotEqual(
+                        baseline, folder(batch, colo="tok", market_data_root="/data/market_data/fal")
+                    )
+                    fallback = folder(batch, fallback_colos=("trds",))
+                    self.assertNotEqual(
+                        folder(batch, fallback_market_data_root="/data/market_data/trds"),
+                        fallback,
+                    )
+                    self.assertNotEqual(
+                        fallback,
+                        folder(batch, fallback_colos=("trds",), fallback_market_data_root="/other"),
+                    )
+
+    def test_simulation_prefetch_covers_the_receive_lookahead(self) -> None:
+        client = RemoteHistoricalResearchClient(
+            RemoteHistoricalResearchConfig(
+                host="hetzner",
+                repo_path="/srv/monte",
+                colo="fal",
+                remote="hetzner:your-bucket-name",
+            )
+        )
+        end_ns = 1782018300000000000
+        for simulators, lookahead_ms in (
+            ({"simulator": {"fill_delta_vs_md_ms": -50}}, 50),
+            ({"simulators": [{"fill_delta_vs_md_ms": -20}, {"fill_delta_vs_md_ms": -50}, {}]}, 50),
+            ({"simulator": {"fill_delta_vs_md_ms": 20}}, 0),
+        ):
+            with self.subTest(simulators=simulators):
+                commands: list[list[str]] = []
+                client._prefetch_simulation(
+                    {"start_ns": end_ns - 10**9, "end_ns": end_ns, **simulators},
+                    ["KURU1.MONUSDC"],
+                    True,
+                    False,
+                    "default",
+                    True,
+                    commands.append,
+                )
+                self.assertIn(f"--end {end_ns + lookahead_ms * 1_000_000} ", commands[0][-1])
 
     def test_remote_simulation_batch_runs_on_host_and_copies_archive_back(self) -> None:
         with TemporaryDirectory() as tmp:

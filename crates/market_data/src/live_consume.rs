@@ -54,12 +54,39 @@ pub struct EnvelopeMeta {
     pub instrument: InstrumentId,
     pub channel: String,
     pub market_type: Option<String>,
+    /// Exchange sequence on the wire envelope, independent of publisher sequencing.
+    pub source_sequence: Option<u64>,
     pub publisher_sequence: Option<u64>,
     pub publisher_session_id: Option<String>,
     pub event_ts_ns: Option<u64>,
     pub received_ts_ns: Option<u64>,
     pub normalized_ts_ns: Option<u64>,
     pub published_ts_ns: Option<u64>,
+}
+
+impl EnvelopeMeta {
+    /// Use the canonical instrument prefix for both live triggers and archive
+    /// partitions. The wire exchange can still carry an older venue name.
+    pub(crate) fn canonical_exchange_and_symbol(&self) -> (String, &str) {
+        let instrument = self.instrument.as_str();
+        let (exchange, symbol) = instrument
+            .split_once('.')
+            .filter(|(exchange, symbol)| !exchange.is_empty() && !symbol.is_empty())
+            .unwrap_or((self.exchange.as_str(), instrument));
+        (exchange.to_ascii_uppercase(), symbol)
+    }
+
+    /// Build the identity shared by actions from this envelope.
+    pub fn market_data_trigger(&self) -> monte_core::MarketDataTrigger {
+        monte_core::MarketDataTrigger {
+            exchange: self.canonical_exchange_and_symbol().0,
+            instrument: self.instrument.clone(),
+            channel: Some(self.channel.clone()),
+            publisher_session_id: self.publisher_session_id.clone(),
+            publisher_sequence: self.publisher_sequence,
+            source_sequence: self.source_sequence,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -892,6 +919,7 @@ fn venue_envelope(envelope: WireEnvelope<Vec<WireUpdate>>) -> Result<Option<Pars
         instrument: InstrumentId::from(instrument.as_str()),
         channel,
         market_type: envelope.market_type,
+        source_sequence: envelope_source_sequence,
         publisher_sequence: envelope.publisher_sequence,
         publisher_session_id: envelope.publisher_session_id,
         event_ts_ns,
@@ -950,6 +978,8 @@ fn decode_wire_update_list(
     venue_ts_ns: Option<Timestamp>,
 ) -> Result<Vec<MarketDataUpdate>> {
     let source = SourceExchange::from_instrument(instrument);
+    let lighter = source == SourceExchange::Lighter;
+    let mut batch_start = 0;
     let seq_gated = source.trades_lead_the_book_by_sequence();
     let onchain = source.is_onchain();
     let mut parsed_updates = Vec::with_capacity(updates.len());
@@ -1052,6 +1082,12 @@ fn decode_wire_update_list(
                 update.set_timestamp(timestamp_ns);
             }
         }
+        // RowBoundary and status markers disappear during normalization.
+        // Finish their preceding message before losing that boundary.
+        if lighter && normalized.is_empty() {
+            order_lighter_trades(&mut parsed_updates[batch_start..]);
+            batch_start = parsed_updates.len();
+        }
         parsed_updates.extend(normalized);
     }
     flush_pending_book_updates(
@@ -1061,7 +1097,19 @@ fn decode_wire_update_list(
         timestamp_ns,
         seq_gated.then_some((envelope_source_sequence, venue_ts_ns)),
     );
+    if lighter {
+        order_lighter_trades(&mut parsed_updates[batch_start..]);
+    }
     Ok(parsed_updates)
+}
+
+fn order_lighter_trades(updates: &mut [MarketDataUpdate]) {
+    crate::level_events::order_lighter_trades(updates, |update| match &update.payload {
+        monte_feed::MarketDataUpdatePayload::PublicTrade(
+            monte_feed::PublicTradeUpdate::Lighter(trade),
+        ) => trade.trade_id,
+        _ => None,
+    });
 }
 
 fn flat_levels(levels: Vec<FlatLevel>) -> Vec<FeedBookLevel> {

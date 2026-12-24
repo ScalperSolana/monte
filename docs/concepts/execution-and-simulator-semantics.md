@@ -303,9 +303,6 @@ Some feeds need particular care when interpreting venue time:
   venue timestamp, so the simulator clamps the snapshot to that trade's time.
 - **Polymarket:** `last_trade_price.timestamp` reflects publish time, about
   24 ms after the book update that shows the match.
-- **Phoenix:** its `l2Book` and `trades` venue time is whole Unix seconds,
-  coarser than a new image every 0.5–0.6 s on SOL, BTC and ETH, and its Solana
-  slot orders events but is not a time, so receive time is the finer clock.
 
 When every simulator uses venue time, matching and strategy replay both
 stream 60-second receive-time windows from `init_ns`. Each simulated

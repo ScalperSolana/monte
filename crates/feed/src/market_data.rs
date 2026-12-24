@@ -237,6 +237,16 @@ pub enum PublicTradeUpdate {
 }
 
 impl PublicTradeUpdate {
+    /// Off-book prints still reach trade signals, but cannot consume visible
+    /// liquidity or fill simulated orders. Older archives may lack flags.
+    pub fn is_book_trade(&self) -> bool {
+        match self {
+            Self::KalshiBlock(_) => false,
+            Self::Bybit(t) => t.block_trade != Some(true) && t.rpi != Some(true),
+            _ => true,
+        }
+    }
+
     pub fn trade_update(&self) -> &TradeUpdate {
         match self {
             Self::TradeUpdate(update) | Self::KalshiBlock(update) => update,
@@ -340,8 +350,14 @@ pub struct HyperliquidTradeUpdate {
     pub seller: Option<[u8; 20]>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LighterTradeUpdate {
+    /// Original Lighter type, including liquidation and future venue values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trade_type: Option<String>,
+    /// Exchange trade ID. Older live publishers omitted it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trade_id: Option<u64>,
     pub trade_update: TradeUpdate,
     #[serde(
         default,
@@ -1063,6 +1079,9 @@ impl MarketDataUpdate {
 /// processing exactly once per packet.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MarketDataPacket {
+    /// Present for replay of archived envelopes. Native archives may only
+    /// establish the instrument, which is already on the updates.
+    pub archived_trigger: Option<std::sync::Arc<monte_core::MarketDataTrigger>>,
     updates: Vec<MarketDataUpdate>,
 }
 
@@ -1078,12 +1097,16 @@ impl MarketDataPacket {
             updates.iter().all(|update| update.timestamp() == timestamp),
             "MarketDataPacket updates must share a timestamp"
         );
-        Self { updates }
+        Self {
+            updates,
+            archived_trigger: None,
+        }
     }
 
     pub fn single(update: MarketDataUpdate) -> Self {
         Self {
             updates: vec![update],
+            archived_trigger: None,
         }
     }
 
@@ -1122,6 +1145,19 @@ impl MarketDataPacket {
 
     pub fn updates(&self) -> &[MarketDataUpdate] {
         &self.updates
+    }
+
+    /// Transform updates in place without losing the archived envelope.
+    pub fn map_updates(mut self, mut apply: impl FnMut(&mut MarketDataUpdate)) -> Self {
+        for update in &mut self.updates {
+            apply(update);
+        }
+        assert!(
+            self.updates
+                .iter()
+                .all(|u| u.timestamp() == self.timestamp())
+        );
+        self
     }
 
     pub fn into_updates(self) -> Vec<MarketDataUpdate> {
@@ -1298,30 +1334,6 @@ mod tests {
         assert!(hellotrade.trades_lead_the_book());
     }
 
-    /// Phoenix sends a whole, deep book image (limit orders and splines)
-    /// as every `l2Book` message, and its trades lead the image that
-    /// shows them.
-    #[test]
-    fn phoenix_sends_deep_whole_images_and_its_trades_lead() {
-        for instrument in [
-            "PHOENIX.SOLUSDCP",
-            "PHOENIX.KBONKUSDCP",
-            "PHOENIX.EURUSDUSDCP",
-        ] {
-            let phoenix = exchange(instrument);
-            assert_eq!(phoenix, SourceExchange::Phoenix);
-            assert!(!phoenix.is_onchain());
-            assert!(!phoenix.is_order_by_order());
-            assert!(!SourceExchange::instrument_is_order_by_order(
-                &InstrumentId::from(instrument)
-            ));
-            assert!(phoenix.caps_book_depth());
-            assert!(phoenix.feed_waits_for_a_snapshot());
-            assert!(phoenix.trades_lead_the_book());
-            assert!(!phoenix.trades_lead_the_book_by_sequence());
-        }
-    }
-
     #[test]
     fn an_onchain_venue_is_order_by_order() {
         for instrument in ["KURU1.MONUSDC", "KURU2.WETHUSDC", "CRYSTAL.MONUSDC"] {
@@ -1443,6 +1455,18 @@ mod tests {
     }
 
     #[test]
+    fn aster_waits_for_a_snapshot_and_applies_only_depth_to_the_book() {
+        let aster = exchange("ASTER.BTCUSDTP");
+        assert_eq!(aster, SourceExchange::Aster);
+        assert!(!aster.is_onchain());
+        assert!(!aster.is_order_by_order());
+        assert!(!aster.caps_book_depth());
+        assert!(aster.feed_waits_for_a_snapshot());
+        assert!(!aster.trades_lead_the_book());
+        assert!(!aster.trades_lead_the_book_by_sequence());
+    }
+
+    #[test]
     fn atlas_uses_sequence_gated_trade_cleaning() {
         for instrument in ["ATLAS.BTCUSDTP", "ATLAS.ZROUSDT"] {
             let atlas = exchange(instrument);
@@ -1515,6 +1539,8 @@ mod tests {
         let lighter = MarketDataUpdate::public_trade_update(
             "LIGHTER.MONUSDCP",
             PublicTradeUpdate::Lighter(LighterTradeUpdate {
+                trade_type: Some("liquidation".into()),
+                trade_id: Some(16_164_557_907),
                 trade_update: base_trade,
                 tx_hash: Some(lighter_hash),
                 is_maker_ask: Some(true),

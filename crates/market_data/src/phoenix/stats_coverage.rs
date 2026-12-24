@@ -8,8 +8,12 @@
 //! - **Pending:** asked for, no answer yet.
 //! - **Subscribed:** an ack named it (in time or late), or its entries
 //!   arrived. Its funding is recorded from then on, starting from a new
-//!   baseline: the chain is broken when it becomes subscribed, so its first
-//!   frame writes a seed and never a step.
+//!   baseline: the chain is broken when it becomes covered, so its first
+//!   frame writes a seed and never a step. A market that has been
+//!   uncovered (any of the states below) is covered again only by an
+//!   accepted entry: the ack of its retry, or a late ack, proves only that
+//!   Phoenix took the request, so it is logged as such and changes neither
+//!   its coverage nor its counters until an entry comes.
 //! - **Missing:** an ack for its request named other markets, not this one.
 //! - **Refused:** an `error` frame or an ack with a status other than
 //!   `subscribed` named it (or, naming no market, answered its request).
@@ -94,6 +98,13 @@ pub(super) enum Change {
         symbols: Vec<String>,
         how: &'static str,
     },
+    /// These uncovered markets' request was acked (`how`: acked or acked
+    /// late), and nothing is covered by it: each is covered by its first
+    /// accepted entry.
+    Acked {
+        symbols: Vec<String>,
+        how: &'static str,
+    },
     /// These markets are not: their funding is not recorded until a retry,
     /// due in `retry_in`, or a late ack covers them.
     Uncovered {
@@ -123,8 +134,9 @@ struct Market {
     retry_at: Option<Instant>,
     /// When its last entry was taken, or it was last covered.
     heard_at: Instant,
-    /// Covered by an entry, or by an ack before it ever went silent: an
-    /// ack of a silent market's retry proves nothing until entries come.
+    /// Covered by an entry, or by the ack of its first request while it had
+    /// never been uncovered: an ack of a retry, or a late one, proves
+    /// nothing until an entry comes.
     proven: bool,
     /// What its silences did (see [`silence`]).
     silence: silence::MarketSilence,
@@ -133,6 +145,20 @@ struct Market {
 impl Market {
     fn is_covered(&self) -> bool {
         self.state == StatsState::Subscribed && self.proven
+    }
+
+    /// Whether it has ever been uncovered: then only an entry covers it.
+    fn was_uncovered(&self) -> bool {
+        self.uncovered_since.is_some() || !self.uncovered_before.is_zero()
+    }
+
+    /// Its state in words, an acked market with no entry yet told apart.
+    fn describe(&self) -> &'static str {
+        if self.state == StatsState::Subscribed && !self.proven {
+            "acked, no entry yet"
+        } else {
+            self.state.describe()
+        }
     }
 }
 
@@ -229,18 +255,21 @@ impl StatsCoverage {
             .map(|since| now.saturating_duration_since(since))
     }
 
-    /// Cover the market at `index`: `by_entry` when one of its entries was
-    /// taken, not an ack.
-    fn cover(&mut self, index: usize, how: &'static str, now: Instant, by_entry: bool) {
+    /// Subscribe the market at `index`: `by_entry` when one of its entries
+    /// was taken, not an ack. Whether it is covered now: by an entry, or by
+    /// an ack while it had never been uncovered.
+    fn cover(&mut self, index: usize, how: &'static str, now: Instant, by_entry: bool) -> bool {
         let market = &mut self.markets[index];
         market.state = StatsState::Subscribed;
         market.covered_by = Some(how);
         market.retry_at = None;
         market.heard_at = now;
         market.proven = false;
-        if by_entry || !market.silence.alone {
+        let covered = by_entry || !market.was_uncovered();
+        if covered {
             self.prove(index, now);
         }
+        covered
     }
 
     /// The covered market at `index` has its funding recorded again: its
@@ -344,6 +373,7 @@ impl StatsCoverage {
             )));
         }
         let (mut on_time, mut late, mut twice) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut awaiting, mut awaiting_late) = (Vec::new(), Vec::new());
         for name in &known {
             let Some(index) = self.find(name) else {
                 continue;
@@ -359,11 +389,13 @@ impl StatsCoverage {
                 continue;
             }
             let how = if answers { "acked" } else { "acked late" };
-            self.cover(index, how, now, false);
-            if answers {
-                on_time.push(self.markets[index].symbol.clone());
-            } else {
-                late.push(self.markets[index].symbol.clone());
+            let covered = self.cover(index, how, now, false);
+            let symbol = self.markets[index].symbol.clone();
+            match (covered, answers) {
+                (true, true) => on_time.push(symbol),
+                (true, false) => late.push(symbol),
+                (false, true) => awaiting.push(symbol),
+                (false, false) => awaiting_late.push(symbol),
             }
         }
         if !twice.is_empty() {
@@ -386,6 +418,11 @@ impl StatsCoverage {
         for (symbols, how) in [(on_time, "acked"), (late, "acked late")] {
             if !symbols.is_empty() {
                 changes.push(Change::Covered { symbols, how });
+            }
+        }
+        for (symbols, how) in [(awaiting, "acked"), (awaiting_late, "acked late")] {
+            if !symbols.is_empty() {
+                changes.push(Change::Acked { symbols, how });
             }
         }
         changes
@@ -437,7 +474,8 @@ impl StatsCoverage {
     /// [`Self::accepts`]). A market that was not subscribed is now: its
     /// stats are flowing. Returned as a change when it had been uncovered,
     /// so its chain starts again; a market whose entries came before its
-    /// first ack has nothing to start again.
+    /// first ack has nothing to start again. A market whose retry was acked
+    /// is covered by this, its first entry since.
     pub(super) fn on_entry(
         &mut self,
         symbol: &str,
@@ -457,10 +495,16 @@ impl StatsCoverage {
                 .recovered(now.saturating_duration_since(started));
         }
         if market.state == StatsState::Subscribed {
-            if !market.proven {
-                self.prove(index, now);
+            if market.proven {
+                return None;
             }
-            return None;
+            let how = "its first entry since the ack arrived";
+            market.covered_by = Some(how);
+            self.prove(index, now);
+            return Some(Change::Covered {
+                symbols: vec![symbol.to_owned()],
+                how,
+            });
         }
         let first_request = market.state == StatsState::Pending
             && market.uncovered_since.is_none()
@@ -544,7 +588,7 @@ impl StatsCoverage {
                 Some(format!(
                     "{} ({} for {}s: {}; {} retries, {retry})",
                     market.symbol,
-                    market.state.describe(),
+                    market.describe(),
                     now.saturating_duration_since(since).as_secs(),
                     market.reason,
                     market.retries
@@ -578,7 +622,7 @@ impl StatsCoverage {
                 if market.silence.silences > 0 {
                     return Some(self.silence_report(market, total));
                 }
-                if market.state == StatsState::Subscribed {
+                if market.is_covered() {
                     return (market.retries > 0 || !market.uncovered_before.is_zero()).then(|| {
                         format!(
                             "{VENUE} funding: {}: marketStatsV2 subscribed ({}) after {total}s uncovered and {} retries; no funding was recorded for it before",
@@ -597,7 +641,7 @@ impl StatsCoverage {
                     format!(
                         "{VENUE} funding: {}: marketStatsV2 not subscribed at exit ({}: {}); no funding recorded for its last {total}s, {} retries",
                         market.symbol,
-                        market.state.describe(),
+                        market.describe(),
                         market.reason,
                         market.retries
                     )

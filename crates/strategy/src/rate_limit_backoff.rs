@@ -317,6 +317,7 @@ impl RateLimitBackoff {
                     }
                 }
                 OrderIntent::Cancel { instrument, .. }
+                | OrderIntent::CancelAllForSide { instrument, .. }
                 | OrderIntent::CancelOrder { instrument, .. }
                 | OrderIntent::CancelAllForActor { instrument, .. } => {
                     if self.cancels_delayed(instrument, now) {
@@ -397,6 +398,11 @@ fn cancel_targets(intent: &OrderIntent, manager: &OrderManager) -> Vec<InternalO
             actor_id,
             instrument,
             side,
+        }
+        | OrderIntent::CancelAllForSide {
+            actor_id,
+            instrument,
+            side,
         } => order.actor_id == *actor_id && order.instrument == *instrument && order.side == *side,
         OrderIntent::CancelOrder {
             internal_order_id, ..
@@ -408,8 +414,7 @@ fn cancel_targets(intent: &OrderIntent, manager: &OrderManager) -> Vec<InternalO
         _ => false,
     };
     manager
-        .orders()
-        .values()
+        .ordered_values()
         .filter(|order| order.is_resting() && matches(order))
         .map(|order| order.internal_order_id.clone())
         .collect()

@@ -29,7 +29,6 @@ CASES = [
     ('extended/perp/events/BTCUSDCP', 'EXTENDED.BTCUSDCP'),
     ('extended/spot/events/BTCUSDC', 'EXTENDED.BTCUSDC'),
     ('qfex/events/AAPLUSDP', 'QFEX.AAPLUSDP'),
-    ('phoenix/events/SOLUSDCP', 'PHOENIX.SOLUSDCP'),
     ('kalshi/event/events/KXBTC-26DEC31-T100000', 'KALSHI.KXBTC-26DEC31-T100000'),
     ('kalshi/perp/events/XRPUSDP', 'KALSHI.PERP.XRPUSDP'),
     ('binance/usdm/events/MONUSDT', 'BINANCE.MONUSDTP'),

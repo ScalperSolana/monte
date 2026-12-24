@@ -41,12 +41,17 @@ struct FakeClobState {
     trades: Vec<Value>,
     trade_reads: usize,
     trades_after: Option<u64>,
+    fail_fee_read: bool,
     fail_trade_read: Option<usize>,
     conditional_balance_atoms: u128,
     collateral_balance_atoms: u128,
     reject_post_order_with: Option<(u16, String)>,
     unmatched_next_order: bool,
     cancel_market_orders_calls: usize,
+    heartbeat_delay: Duration,
+    order_delay: Duration,
+    heartbeat_ids: Vec<Value>,
+    heartbeat_mismatches: usize,
     http_requests: usize,
     ws_connections: usize,
     submitted_orders: Vec<Value>,
@@ -226,6 +231,14 @@ async fn handle_http_connection(stream: &mut tokio::net::TcpStream, state: &Arc<
     let body = String::from_utf8_lossy(&raw[body_start..body_end]);
 
     let (status, resp_body) = route_http(method, path, query, &body, state);
+    if path == "/order" && method == "POST" {
+        let delay = state.lock().unwrap().order_delay;
+        tokio::time::sleep(delay).await;
+    }
+    if path == "/v1/heartbeats" {
+        let delay = state.lock().unwrap().heartbeat_delay;
+        tokio::time::sleep(delay).await;
+    }
     let response = format!(
         "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
         resp_body.len()
@@ -243,6 +256,17 @@ fn route_http(
     let mut st = state.lock().unwrap();
     st.http_requests += 1;
     match (method, path) {
+        ("POST", "/v1/heartbeats") => {
+            let request: Value = serde_json::from_str(body).unwrap();
+            st.heartbeat_ids.push(request["heartbeat_id"].clone());
+            if st.heartbeat_mismatches > 0 {
+                st.heartbeat_mismatches -= 1;
+                return (400, json!({
+                    "error_msg": "Invalid Heartbeat ID", "heartbeat_id": "expected"
+                }).to_string());
+            }
+            (200, json!({"heartbeat_id": format!("id-{}", st.heartbeat_ids.len())}).to_string())
+        }
         ("GET", "/book") => (
             200,
             json!({
@@ -272,6 +296,13 @@ fn route_http(
                 ]
             })
             .to_string(),
+        ),
+        ("GET", p) if p.starts_with("/clob-markets/") && st.fail_fee_read => {
+            (503, "fee lookup unavailable".to_owned())
+        }
+        ("GET", p) if p == format!("/clob-markets/{TEST_CONDITION_ID}") => (
+            200,
+            json!({ "c": TEST_CONDITION_ID, "fd": { "r": 0.05, "e": 1, "to": true } }).to_string(),
         ),
         ("GET", "/balance-allowance") => {
             let bal = if query.contains("COLLATERAL") {
@@ -521,8 +552,7 @@ async fn direct_post_only_fak_is_rejected_without_an_http_request() {
     assert_eq!(server.state.lock().unwrap().http_requests, 0);
 }
 
-#[test]
-fn submits_fills_deduplicates_and_cancels_orders() {
+fn with_stale_order() -> FakeClobState {
     let mut initial = FakeClobState::default();
     initial.conditional_balance_atoms = 10_000_000;
     // Seed a stale resting order on our token so startup cancels it.
@@ -535,7 +565,61 @@ fn submits_fills_deduplicates_and_cancels_orders() {
             "asset_id": TEST_TOKEN_ID
         }),
     );
+    initial
+}
+
+#[test]
+fn startup_cancels_resting_orders_before_failing_fee_lookup() {
+    let mut initial = with_stale_order();
+    initial.fail_fee_read = true;
     let server = FakeClobServer::start(initial);
+    let err = connect_polymarket_live_venue_with_limits(server.config(), RecoveryLimits::default())
+        .err()
+        .expect("startup must fail when fees are unavailable");
+    assert!(err.to_string().contains("503"), "{err}");
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.cancel_market_orders_calls, 1);
+    assert!(state.open_orders.is_empty());
+}
+
+#[test]
+fn startup_fee_applies_to_taker_fill() {
+    let server = FakeClobServer::start(FakeClobState::default());
+    let (mut venue, _) =
+        connect_polymarket_live_venue_with_limits(server.config(), RecoveryLimits::default())
+            .unwrap();
+    venue
+        .submit(submit_req("take", Side::Buy, 0.50, 10.0, OrderType::Limit, false))
+        .unwrap();
+    let accepted = wait_for_events(&mut venue, 1);
+    let OrderEvent::Accepted { venue_order_id, .. } = &accepted[0] else {
+        panic!("expected acceptance, got {accepted:?}");
+    };
+    let trade = json!({
+        "event_type": "trade",
+        "id": "trade-taker",
+        "market": TEST_CONDITION_ID,
+        "asset_id": TEST_TOKEN_ID,
+        "taker_order_id": venue_order_id.as_str(),
+        "trader_side": "TAKER",
+        "side": "BUY",
+        "size": "5",
+        "price": "0.50",
+        "fee_rate_bps": "0",
+        "status": "MATCHED"
+    });
+    server.ws_tx.send(trade.to_string()).unwrap();
+    let fills = wait_for_events(&mut venue, 1);
+    assert!(matches!(
+        &fills[0],
+        OrderEvent::Filled { liquidity: FillLiquidity::Aggressive, fee_quote, .. }
+            if *fee_quote == 0.0625
+    ), "expected market taker fee, got {fills:?}");
+}
+
+#[test]
+fn submits_fills_deduplicates_and_cancels_orders() {
+    let server = FakeClobServer::start(with_stale_order());
     let (mut venue, info) =
         connect_polymarket_live_venue_with_limits(server.config(), RecoveryLimits::default())
             .unwrap();
@@ -663,6 +747,89 @@ fn cancel_all_cancels_multiple_resting_orders() {
     let canceled = wait_for_events(&mut venue, 2);
     assert_eq!(canceled.len(), 2);
     assert!(canceled.iter().all(|e| matches!(e, OrderEvent::CancelAccepted { .. })));
+}
+
+#[test]
+fn reconnect_preserves_heartbeat_and_retries_with_expected_id() {
+    let server = FakeClobServer::start(Default::default());
+    let mut config = server.config();
+    config.enable_heartbeats = true;
+    let (mut venue, _) =
+        connect_polymarket_live_venue_with_limits(config, RecoveryLimits::default()).unwrap();
+    {
+        let mut state = server.state.lock().unwrap();
+        assert_eq!(state.heartbeat_ids, [json!("")]);
+        state.heartbeat_mismatches = 1;
+    }
+    server.drop_ws_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while server.state.lock().unwrap().heartbeat_ids.len() < 3 {
+        venue.check_health().unwrap();
+        assert!(Instant::now() < deadline, "heartbeat not restored on reconnect");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.heartbeat_ids, [json!(""), json!("id-1"), json!("expected")]);
+    assert_eq!(state.ws_connections, 2);
+}
+
+#[test]
+fn slow_order_crossing_heartbeat_expiry_reconciles_before_queued_submit() {
+    let server = FakeClobServer::start(FakeClobState {
+        order_delay: Duration::from_secs(11),
+        ..Default::default()
+    });
+    let mut config = server.config();
+    config.enable_heartbeats = true;
+    let (mut venue, _) =
+        connect_polymarket_live_venue_with_limits(config, RecoveryLimits::default()).unwrap();
+    for id in ["slow", "queued"] {
+        venue.submit(submit_req(id, Side::Buy, 0.50, 10.0, OrderType::Limit, true)).unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(16);
+    while server.state.lock().unwrap().heartbeat_ids.len() < 2 {
+        venue.check_health().unwrap();
+        assert!(Instant::now() < deadline, "heartbeat was not restored");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.submitted_orders.len(), 1);
+    assert_eq!(state.cancel_market_orders_calls, 1);
+    assert_eq!(state.ws_connections, 2);
+    assert!(state.open_orders.is_empty());
+    assert!(venue.poll().iter().any(|event| matches!(
+        event, OrderEvent::Rejected { internal_order_id, reason: RejectReason::Reconnecting(_), .. }
+            if internal_order_id.as_str() == "queued"
+    )));
+}
+
+#[test]
+fn slow_heartbeat_does_not_enable_order_entry() {
+    let server = FakeClobServer::start(FakeClobState {
+        heartbeat_delay: Duration::from_secs(6),
+        ..Default::default()
+    });
+    let mut config = server.config();
+    config.enable_heartbeats = true;
+    let error = connect_polymarket_live_venue_with_limits(config, RecoveryLimits::default())
+        .err()
+        .expect("delayed heartbeat must block startup");
+    assert!(error.to_string().contains("heartbeat timed out"), "{error}");
+}
+
+#[test]
+fn repeated_heartbeat_mismatch_blocks_startup_after_one_retry() {
+    let server = FakeClobServer::start(FakeClobState {
+        heartbeat_mismatches: 2,
+        ..Default::default()
+    });
+    let mut config = server.config();
+    config.enable_heartbeats = true;
+    let error = connect_polymarket_live_venue_with_limits(config, RecoveryLimits::default())
+        .err()
+        .expect("startup must fail without a valid heartbeat");
+    assert!(error.to_string().contains("heartbeat failed"), "{error}");
+    assert_eq!(server.state.lock().unwrap().heartbeat_ids, [json!(""), json!("expected")]);
 }
 
 #[test]
@@ -821,16 +988,14 @@ fn every_request_is_timed_sent_or_not() {
     assert!(matches!(&events[1], OrderEvent::Rejected { reason: RejectReason::PostOnlyWouldCross(_), .. }));
     assert!(matches!(&events[2], OrderEvent::Accepted { .. }));
 
-    let timed = venue.poll_action_lifecycle_timestamps();
-    assert_eq!(timed.len(), 3, "every request must be timed, sent or not");
-    assert_eq!(timed[0].internal_order_id.as_str(), "bad-tick");
-    assert!(timed[0].timing.send_start_ts.is_none());
-    assert_eq!(timed[1].internal_order_id.as_str(), "cross-po");
-    assert!(timed[1].timing.send_start_ts.is_some());
-    assert!(timed[1].timing.send_done_ts.is_some());
-    assert_eq!(timed[2].internal_order_id.as_str(), "good-1");
-    assert!(timed[2].timing.send_start_ts.is_some());
-    assert!(timed[2].timing.send_done_ts.is_some());
+    crate::worker::assert_timings(
+        &mut venue,
+        [
+            ("bad-tick", false),
+            ("cross-po", true),
+            ("good-1", true),
+        ],
+    );
 
     // 4. Cancel + CancelAll are also timed.
     let venue_id = match &events[2] {
@@ -842,25 +1007,19 @@ fn every_request_is_timed_sent_or_not() {
         .unwrap();
     let cancel_ev = wait_for_events(&mut venue, 1);
     assert!(matches!(&cancel_ev[0], OrderEvent::CancelAccepted { .. }));
-    let cancel_timed = venue.poll_action_lifecycle_timestamps();
-    assert_eq!(cancel_timed.len(), 1);
-    assert!(cancel_timed[0].timing.send_start_ts.is_some());
-    assert!(cancel_timed[0].timing.send_done_ts.is_some());
+    crate::worker::assert_timings(&mut venue, [("good-1", true)]);
 
     venue
         .submit(submit_req("good-2", Side::Buy, 0.50, 10.0, OrderType::Limit, false))
         .unwrap();
     let _ = wait_for_events(&mut venue, 1);
-    let _ = venue.poll_action_lifecycle_timestamps();
+    crate::worker::assert_timings(&mut venue, [("good-2", true)]);
     venue
         .cancel_all(vec![cancel_req("good-2", None, Side::Buy, 5_000)])
         .unwrap();
     let ca_ev = wait_for_events(&mut venue, 1);
     assert!(matches!(&ca_ev[0], OrderEvent::CancelAccepted { .. }));
-    let ca_timed = venue.poll_action_lifecycle_timestamps();
-    assert_eq!(ca_timed.len(), 1);
-    assert!(ca_timed[0].timing.send_start_ts.is_some());
-    assert!(ca_timed[0].timing.send_done_ts.is_some());
+    crate::worker::assert_timings(&mut venue, [("good-2", true)]);
 }
 
 #[test]
@@ -925,6 +1084,27 @@ fn unmatched_ioc_emits_accepted_and_expired_and_local_rejects_work() {
             ..
         }
     ));
+}
+
+#[test]
+fn ioc_the_venue_refuses_as_unmatched_expires() {
+    let mut initial = FakeClobState::default();
+    initial.reject_post_order_with = Some((
+        400,
+        "no orders found to match with FAK order. FAK orders are partially filled or killed \
+         if no match is found."
+            .to_owned(),
+    ));
+    let server = FakeClobServer::start(initial);
+    let (mut venue, _) =
+        connect_polymarket_live_venue_with_limits(server.config(), RecoveryLimits::default())
+            .unwrap();
+
+    venue
+        .submit(submit_req("ioc-missed", Side::Buy, 0.50, 5.0, OrderType::Ioc, false))
+        .unwrap();
+    let events = wait_for_events(&mut venue, 1);
+    assert!(matches!(&events[..], [OrderEvent::Expired { .. }]), "{events:?}");
 }
 
 #[test]

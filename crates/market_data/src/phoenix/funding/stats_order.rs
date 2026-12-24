@@ -60,18 +60,7 @@ impl StatsOrder {
         let (slot, index) = key;
         self.unslotted += u64::from(slot.is_none());
         self.unindexed += u64::from(index.is_none());
-        let placed = match (self.last, slot) {
-            (None, _) => Placed::After,
-            (Some((Some(last_slot), _)), Some(slot)) if slot > last_slot => Placed::After,
-            (Some((Some(last_slot), _)), Some(slot)) if slot < last_slot => Placed::Behind,
-            (Some((Some(_), Some(last_index))), Some(_)) => match index {
-                Some(index) if index < last_index => Placed::Behind,
-                Some(index) if index == last_index => Placed::Same,
-                Some(_) => Placed::After,
-                None => Placed::Unordered,
-            },
-            _ => Placed::Unordered,
-        };
+        let placed = self.placement(key);
         match placed {
             Placed::After => self.last = Some(key),
             Placed::Unordered => {
@@ -89,6 +78,23 @@ impl StatsOrder {
             Placed::Behind => self.stepped_back += 1,
         }
         placed
+    }
+
+    /// Where `key` falls against the last key taken, changing nothing.
+    pub(in crate::phoenix) fn placement(&self, key: StatsKey) -> Placed {
+        let (slot, index) = key;
+        match (self.last, slot) {
+            (None, _) => Placed::After,
+            (Some((Some(last_slot), _)), Some(slot)) if slot > last_slot => Placed::After,
+            (Some((Some(last_slot), _)), Some(slot)) if slot < last_slot => Placed::Behind,
+            (Some((Some(_), Some(last_index))), Some(_)) => match index {
+                Some(index) if index < last_index => Placed::Behind,
+                Some(index) if index == last_index => Placed::Same,
+                Some(_) => Placed::After,
+                None => Placed::Unordered,
+            },
+            _ => Placed::Unordered,
+        }
     }
 
     /// Whether `key`, fully known, is the last key: the frame just placed

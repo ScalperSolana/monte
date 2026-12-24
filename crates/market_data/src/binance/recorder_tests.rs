@@ -118,15 +118,11 @@ fn a_close_frame_on_one_category_ends_the_recorder() {
         &[("spot", "BTCUSDT"), ("perp", "BTCUSDT")],
         (&spot.url, &usdm.url),
         None,
-        |_| {
-            let error = run_until_done(&runtime, run_from_env).expect_err("closed");
-            assert!(
-                error
-                    .to_string()
-                    .contains("Binance spot websocket closed by the venue"),
-                "{error:#}"
-            );
-        },
+        |_| crate::test_env::assert_recorder_stops(
+            &runtime,
+            run_from_env,
+            "Binance spot websocket closed by the venue",
+        ),
     );
 }
 
@@ -263,17 +259,16 @@ fn reloading_config_does_not_reclaim_the_archive() {
         ("ws://unused", "ws://unused"),
         None,
         |_| {
-            let config = runtime.block_on(Config::from_env()).expect("startup");
+            let (config, _) = crate::test_env::startup_and_reload(
+                || runtime.block_on(Config::from_env()),
+                |config| &config.data_dir,
+            );
             let names: Vec<&str> = config
                 .markets
                 .iter()
                 .map(|market| market.instrument_symbol.as_str())
                 .collect();
             assert_eq!(names, ["BTCUSDT", "BTCUSDTP"]);
-            crate::archive_lock::claim(&config.data_dir).expect("startup claims the archive");
-            runtime
-                .block_on(Config::from_env())
-                .expect("a config reload while this process holds the archive");
         },
     );
 }
@@ -323,20 +318,7 @@ fn partial_depth_older_than_lookback_is_not_dropped() {
             run_until_done(&runtime, run_from_env).expect_err("closed");
             let files = segment_files(&root.join("market_data/binance/usdm/events/DOGEUSDT"));
             assert_eq!(files.len(), 1, "{files:?}");
-            let reader = apache_avro::Reader::new(std::fs::File::open(&files[0]).unwrap()).unwrap();
-            let event_types: Vec<String> = reader
-                .map(|row| match row.unwrap() {
-                    apache_avro::types::Value::Record(fields) => fields
-                        .into_iter()
-                        .find(|(name, _)| name == "eventType")
-                        .and_then(|(_, value)| match value {
-                            apache_avro::types::Value::Enum(_, label) => Some(label),
-                            _ => None,
-                        })
-                        .expect("eventType enum"),
-                    other => panic!("expected record, got {other:?}"),
-                })
-                .collect();
+            let event_types = crate::test_env::segment_event_types(&files[0]);
             assert_eq!(
                 event_types,
                 vec!["Snapshot".to_string()],
@@ -358,15 +340,11 @@ fn a_silent_connection_ends_the_recorder() {
         &[("perp", "BTCUSDT")],
         ("ws://unused", &usdm.url),
         Some("perp"),
-        |_| {
-            let error = run_until_done(&runtime, run_from_env).expect_err("silent");
-            assert!(
-                error
-                    .to_string()
-                    .contains("Binance usdm websocket silent for"),
-                "{error:#}"
-            );
-        },
+        |_| crate::test_env::assert_recorder_stops(
+            &runtime,
+            run_from_env,
+            "Binance usdm websocket silent for",
+        ),
     );
 }
 
@@ -502,15 +480,11 @@ fn a_connection_that_only_pings_ends_the_recorder() {
         &[("perp", "BTCUSDT")],
         ("ws://unused", &usdm.url),
         Some("perp"),
-        |_| {
-            let error = run_until_done(&runtime, run_from_env).expect_err("no data");
-            assert!(
-                error
-                    .to_string()
-                    .contains("Binance usdm websocket sent no data for"),
-                "{error:#}"
-            );
-        },
+        |_| crate::test_env::assert_recorder_stops(
+            &runtime,
+            run_from_env,
+            "Binance usdm websocket sent no data for",
+        ),
     );
 }
 

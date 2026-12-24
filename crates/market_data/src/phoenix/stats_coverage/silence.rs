@@ -139,6 +139,18 @@ impl StatsCoverage {
         self.uncover(&silent, StatsState::Silent, &reason, now)
     }
 
+    /// Whether an entry for `symbol` from the stream `tag` would be ignored
+    /// by [`Self::accepts`], counting nothing: the market has been asked for
+    /// alone and `tag` is another stream's.
+    pub(in crate::phoenix) fn ignores(&self, symbol: &str, tag: Option<&str>) -> bool {
+        self.find(symbol).is_some_and(|index| {
+            matches!(
+                (&self.markets[index].silence.stream, tag),
+                (Some(own), Some(tag)) if tag != own
+            )
+        })
+    }
+
     /// Whether an entry for `symbol` from the stream `tag` is taken: always,
     /// unless the market has been asked for alone and `tag` is another
     /// stream's. Called before the entry can cover the market or count as
@@ -217,11 +229,6 @@ impl StatsCoverage {
             .sum()
     }
 
-    /// The silence limit.
-    pub(in crate::phoenix) fn silence_limit(&self) -> Duration {
-        self.silence_limit
-    }
-
     /// The exit report's line for a market that went silent, `total` the
     /// seconds it was uncovered in all.
     pub(super) fn silence_report(&self, market: &Market, total: u64) -> String {
@@ -234,7 +241,7 @@ impl StatsCoverage {
         } else {
             format!(
                 "not recorded at exit ({}: {})",
-                market.state.describe(),
+                market.describe(),
                 market.reason
             )
         };

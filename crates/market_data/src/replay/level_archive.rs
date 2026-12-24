@@ -1,7 +1,6 @@
-//! Replay for venues that archive absolute level changes: Atlas, Based,
-//! Binance, Bitget, Bybit, CDC, Coinbase, Extended, Gate, Kalshi, Kraken,
-//! KuCoin, Lighter, OKX, PENDLELOB, Phoenix, Polymarket, QFEX, Travix, and
-//! Upbit.
+//! Replay for venues that archive absolute level changes: Binance, Bitget,
+//! Bybit, CDC, Coinbase, Extended, Gate, Kraken, KuCoin, Lighter, OKX,
+//! Polymarket, QFEX, and Upbit.
 //!
 //! Their event streams share one payload union (snapshot, level changes,
 //! trade), so one reader serves them all. Each event replays as the live
@@ -18,17 +17,16 @@
 
 use super::continuation::ReplayContinuation;
 use super::recorded_markets::market_dir_name;
-use super::recording_gaps::{RecordingGaps, reaching_start, unseed_after};
 use super::segments::Segments;
 use crate::avro_files::{discover_avro_files, ensure_partition_covers_end};
 use crate::level_events::{ArchivedTradeSide, Level, LevelChange, is_print};
-use anyhow::{Context, Result, anyhow};
 use monte_core::{InstrumentId, Side, Timestamp};
 use monte_engine::{BookSnapshot, MarketDataPacket, MarketDataUpdate, SourceExchange};
 use monte_feed::{
     BookUpdate, BybitTradeUpdate, CoinbaseTradeUpdate, FeedBookLevel, LighterTradeUpdate,
     MultiLevelBookUpdate, OkxTradeUpdate, PublicTradeUpdate, TradeUpdate,
 };
+use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
 use std::path::Path;
 
@@ -72,67 +70,6 @@ pub(super) fn load_venue_events_packets(
     continuation: Option<&mut ReplayContinuation>,
     #[cfg(feature = "profiling")] profile: Option<&mut HistoricalReplayProfile>,
 ) -> Result<Vec<MarketDataPacket>> {
-    venue_events_packets(
-        archive,
-        RecordingGaps::Ignored,
-        market_data_root,
-        venue_dir,
-        venue_label,
-        instrument,
-        start_ns,
-        end_ns,
-        require_end_coverage,
-        continuation,
-        #[cfg(feature = "profiling")]
-        profile,
-    )
-}
-
-/// [`load_venue_events_packets`] for a venue whose book must not be carried
-/// across a hole between segments (see [`super::recording_gaps`]).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn load_venue_events_packets_unseeding_gaps(
-    archive: &LevelArchive,
-    market_data_root: &Path,
-    venue_dir: &str,
-    venue_label: &str,
-    instrument: &InstrumentId,
-    start_ns: Timestamp,
-    end_ns: Timestamp,
-    require_end_coverage: bool,
-    continuation: Option<&mut ReplayContinuation>,
-    #[cfg(feature = "profiling")] profile: Option<&mut HistoricalReplayProfile>,
-) -> Result<Vec<MarketDataPacket>> {
-    venue_events_packets(
-        archive,
-        RecordingGaps::Unseeded,
-        market_data_root,
-        venue_dir,
-        venue_label,
-        instrument,
-        start_ns,
-        end_ns,
-        require_end_coverage,
-        continuation,
-        #[cfg(feature = "profiling")]
-        profile,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn venue_events_packets(
-    archive: &LevelArchive,
-    gaps: RecordingGaps,
-    market_data_root: &Path,
-    venue_dir: &str,
-    venue_label: &str,
-    instrument: &InstrumentId,
-    start_ns: Timestamp,
-    end_ns: Timestamp,
-    require_end_coverage: bool,
-    continuation: Option<&mut ReplayContinuation>,
-    #[cfg(feature = "profiling")] profile: Option<&mut HistoricalReplayProfile>,
-) -> Result<Vec<MarketDataPacket>> {
     let events = market_data_root.join(venue_dir).join("events");
     let dir = market_dir_name(&events, instrument.as_str())?.ok_or_else(|| {
         anyhow!(
@@ -140,16 +77,14 @@ fn venue_events_packets(
             events.display()
         )
     })?;
-    level_packets(
+    load_level_packets(
         archive,
-        gaps,
         &events.join(dir),
         instrument,
         start_ns,
         end_ns,
         require_end_coverage,
         continuation,
-        |_, _| Ok(()),
         #[cfg(feature = "profiling")]
         profile,
     )
@@ -194,37 +129,6 @@ pub(super) fn load_level_packets_with_segment_transform<F>(
     end_ns: Timestamp,
     require_end_coverage: bool,
     continuation: Option<&mut ReplayContinuation>,
-    transform_segment: F,
-    #[cfg(feature = "profiling")] profile: Option<&mut HistoricalReplayProfile>,
-) -> Result<Vec<MarketDataPacket>>
-where
-    F: FnMut(&Path, &mut [LevelEvent]) -> Result<()>,
-{
-    level_packets(
-        archive,
-        RecordingGaps::Ignored,
-        partition_root,
-        instrument,
-        start_ns,
-        end_ns,
-        require_end_coverage,
-        continuation,
-        transform_segment,
-        #[cfg(feature = "profiling")]
-        profile,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn level_packets<F>(
-    archive: &LevelArchive,
-    gaps: RecordingGaps,
-    partition_root: &Path,
-    instrument: &InstrumentId,
-    start_ns: Timestamp,
-    end_ns: Timestamp,
-    require_end_coverage: bool,
-    continuation: Option<&mut ReplayContinuation>,
     mut transform_segment: F,
     #[cfg(feature = "profiling")] mut profile: Option<&mut HistoricalReplayProfile>,
 ) -> Result<Vec<MarketDataPacket>>
@@ -243,7 +147,15 @@ where
         None => &mut transient,
     };
     let start_ns = if archive.seeds_from_snapshot && !continuing {
-        newest_snapshot_ns(partition_root, segments, start_ns, gaps)?.unwrap_or(start_ns)
+        let seed = if SourceExchange::from_instrument(instrument) == SourceExchange::Phoenix {
+            match super::phoenix::opening_asset(partition_root, start_ns, end_ns)? {
+                Some(asset) => newest_snapshot_ns(partition_root, segments, start_ns, Some(asset))?,
+                None => None,
+            }
+        } else {
+            newest_snapshot_ns(partition_root, segments, start_ns, None)?
+        };
+        seed.unwrap_or(start_ns)
     } else {
         start_ns
     };
@@ -264,25 +176,11 @@ where
         if events.len() > before {
             transform_segment(path, &mut events[before..])?;
         }
-        if gaps == RecordingGaps::Unseeded
-            && let Some(unseed_ns) = unseed_after(partition_root, path)?
-            && (start_ns..end_ns).contains(&unseed_ns)
-        {
-            events.push(LevelEvent {
-                timestamp_ns: unseed_ns,
-                venue_timestamp_ns: None,
-                source_sequence: None,
-                kind: LevelEventKind::Snapshot {
-                    snapshot_kind: 0,
-                    bids: Vec::new(),
-                    asks: Vec::new(),
-                },
-            });
-        }
     }
     #[cfg(feature = "profiling")]
     record_replay_avro_read(profile.as_deref_mut(), avro_start, events.len());
 
+    order_lighter_trades(instrument, &mut events);
     collect_packets(
         events,
         |event| event.timestamp_ns,
@@ -302,6 +200,7 @@ pub(super) fn replay_archive_file(
     let mut segments = Segments::transient();
     let mut events = Vec::new();
     read_events(archive, segments.rows(path)?, 0, i64::MAX, &mut events);
+    order_lighter_trades(instrument, &mut events);
     let mut updates = Vec::new();
     for event in events {
         updates.extend(event.into_updates(instrument.clone())?);
@@ -310,19 +209,14 @@ pub(super) fn replay_archive_file(
 }
 
 /// The receive time of the newest archived snapshot at or before `start_ns`,
-/// within [`SEED_LOOKBACK_NS`] of it, and with [`RecordingGaps::Unseeded`]
-/// in segments no hole separates from the start.
+/// within [`SEED_LOOKBACK_NS`] of it.
 fn newest_snapshot_ns(
     partition_root: &Path,
     segments: &mut Segments,
     start_ns: i64,
-    gaps: RecordingGaps,
+    phoenix_asset: Option<u32>,
 ) -> Result<Option<i64>> {
     let earliest_ns = start_ns.saturating_sub(SEED_LOOKBACK_NS);
-    let mut paths = discover_avro_files(partition_root, earliest_ns, start_ns.saturating_add(1))?;
-    if gaps == RecordingGaps::Unseeded {
-        paths = reaching_start(&paths, start_ns);
-    }
     // Read back from the newest segment and stop at the first that holds a
     // snapshot. Segments of one partition do not overlap in time and come
     // sorted, so no earlier one can hold a newer snapshot. The lookback spans
@@ -331,7 +225,15 @@ fn newest_snapshot_ns(
     // only when the start lands in the moment before that image or the
     // recorder was out of sync across the boundary. Reading it regardless
     // decoded a whole segment that `Segments::retain` then dropped.
-    for path in paths.iter().rev() {
+    for path in discover_avro_files(partition_root, earliest_ns, start_ns.saturating_add(1))?
+        .iter()
+        .rev()
+    {
+        if let Some(asset) = phoenix_asset
+            && super::phoenix::definition(path)?.asset_id != asset
+        {
+            continue;
+        }
         let newest = segments
             .rows_with::<ArchivedRecord, _>(
                 path,
@@ -363,8 +265,10 @@ pub(crate) struct LevelEvent {
     pub(crate) kind: LevelEventKind,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct LevelTradeExtra {
+    batch_start: bool,
+    trade_type: Option<ArchivedTradeType>,
     pub(crate) taker_order_id: Option<u128>,
     pub(crate) maker_order_id: Option<u128>,
     pub(crate) block_trade: Option<bool>,
@@ -532,6 +436,8 @@ impl LevelEvent {
                         count: extra.count,
                     }),
                     SourceExchange::Lighter => PublicTradeUpdate::Lighter(LighterTradeUpdate {
+                        trade_id: self.source_sequence,
+                        trade_type: extra.trade_type.map(ArchivedTradeType::into_string),
                         trade_update,
                         tx_hash: extra.tx_hash,
                         is_maker_ask: extra.is_maker_ask,
@@ -588,6 +494,8 @@ pub(super) enum ArchivedPayload {
         size: f64,
         #[serde(rename = "tradeId", default)]
         trade_id_core_seq: Option<ArchivedAtlasCoreSeq>,
+        #[serde(rename = "batchStart", default)]
+        batch_start: bool,
         /// The venue's own trade type, which only
         /// [`LevelArchive::book_trade_type`] gives a meaning.
         #[serde(rename = "tradeType", default)]
@@ -646,35 +554,46 @@ impl<'de> Deserialize<'de> for ArchivedAtlasCoreSeq {
     }
 }
 
-/// How much of an archived `tradeType` is held inline. Every value a venue
-/// sends is far shorter; a longer one cannot equal a venue's own value, and
-/// [`ArchivedTradeType::matches`] says so from the length alone.
 const TRADE_TYPE_BYTES: usize = 24;
 
-/// An archived `tradeType`, held inline so that reading one allocates
-/// nothing.
-#[derive(Clone, Copy)]
-pub(super) struct ArchivedTradeType {
-    len: usize,
-    bytes: [u8; TRADE_TYPE_BYTES],
+/// Keep common trade types inline through replay. Lighter exposes the original
+/// value, so even an unfamiliar, longer type must survive decoding intact.
+#[derive(Clone, Debug)]
+pub(super) enum ArchivedTradeType {
+    Inline {
+        len: u8,
+        bytes: [u8; TRADE_TYPE_BYTES],
+    },
+    Heap(String),
 }
 
 impl ArchivedTradeType {
     #[inline]
     pub(super) fn from_str_inline(value: &str) -> Self {
+        if value.len() > TRADE_TYPE_BYTES {
+            return Self::Heap(value.to_owned());
+        }
         let mut bytes = [0; TRADE_TYPE_BYTES];
-        let kept = value.len().min(TRADE_TYPE_BYTES);
-        bytes[..kept].copy_from_slice(&value.as_bytes()[..kept]);
-        Self {
-            len: value.len(),
+        bytes[..value.len()].copy_from_slice(value.as_bytes());
+        Self::Inline {
+            len: value.len() as u8,
             bytes,
         }
     }
 
     pub(super) fn matches(&self, expected: &str) -> bool {
-        self.len == expected.len()
-            && self.len <= TRADE_TYPE_BYTES
-            && self.bytes[..self.len] == *expected.as_bytes()
+        match self {
+            Self::Inline { len, bytes } => &bytes[..usize::from(*len)] == expected.as_bytes(),
+            Self::Heap(value) => value == expected,
+        }
+    }
+
+    fn into_string(self) -> String {
+        match self {
+            Self::Inline { len, bytes } => String::from_utf8(bytes[..usize::from(len)].to_vec())
+                .expect("inline trade type was copied from a complete UTF-8 string"),
+            Self::Heap(value) => value,
+        }
     }
 }
 
@@ -763,6 +682,23 @@ pub(super) struct ArchivedLevelChange {
     pub(super) size: f64,
 }
 
+fn order_lighter_trades(instrument: &InstrumentId, events: &mut [LevelEvent]) {
+    if SourceExchange::from_instrument(instrument) != SourceExchange::Lighter {
+        return;
+    }
+    // Older segments have no message markers. Adjacent trades at one receive
+    // time are the smallest identifiable group in those recordings.
+    for batch in events.chunk_by_mut(|a, b| {
+        a.timestamp_ns == b.timestamp_ns
+            && !matches!(&b.kind, LevelEventKind::Trade { extra, .. } if extra.batch_start)
+    }) {
+        crate::level_events::order_lighter_trades(batch, |event| match event.kind {
+            LevelEventKind::Trade { .. } => event.source_sequence,
+            _ => None,
+        });
+    }
+}
+
 fn read_events(
     archive: &LevelArchive,
     records: &[ArchivedRecord],
@@ -821,6 +757,7 @@ fn event_kind(archive: &LevelArchive, payload: &ArchivedPayload) -> LevelEventKi
             price,
             size,
             trade_id_core_seq: _,
+            batch_start,
             trade_type,
             taker_order_id,
             maker_order_id,
@@ -838,10 +775,14 @@ fn event_kind(archive: &LevelArchive, payload: &ArchivedPayload) -> LevelEventKi
             price: *price,
             size: *size,
             book_trade: match archive.book_trade_type {
-                Some(expected) => trade_type.is_none_or(|kind| kind.matches(expected)),
+                Some(expected) => trade_type
+                    .as_ref()
+                    .is_none_or(|kind| kind.matches(expected)),
                 None => true,
             },
             extra: LevelTradeExtra {
+                batch_start: *batch_start,
+                trade_type: trade_type.clone(),
                 taker_order_id: taker_order_id.and_then(|v| v.0),
                 maker_order_id: maker_order_id.and_then(|v| v.0),
                 block_trade: *block_trade,

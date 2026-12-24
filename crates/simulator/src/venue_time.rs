@@ -168,6 +168,7 @@ mod tests {
         }
         for instrument in [
             "HELLOTRADE.BTCUSDCP",
+            "ASTER.BTCUSDTP",
             "AFPERPS.BTCUSDCP",
             "KURU1.MONUSDC",
             "KURU2.MONUSDC",
@@ -178,7 +179,6 @@ mod tests {
             "PENDLE.143.YT_SUSDE_28JAN2027_9BF15C",
             "PENDLELOB.143.PT_SUSDE_28JAN2027_9BF15C",
             "PENDLELOB.143.YT_SUSDE_28JAN2027_9BF15C",
-            "PHOENIX.SOLUSDCP",
         ] {
             assert!(!supported(instrument), "{instrument}");
         }

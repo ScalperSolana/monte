@@ -631,7 +631,10 @@ class RemoteHistoricalResearchClient:
             shard_jobs: list[tuple[JsonObject, Path, int, int]] = []
             for shard_index, (shard_start_ns, shard_end_ns) in enumerate(shard_ranges):
                 shard_payload = json.loads(json.dumps(payload))
-                shard_payload["start_ts"] = shard_start_ns
+                # A run's clocks first tick after its start, so a later shard
+                # starts early enough to sample a tick on its boundary. The
+                # merge drops any row before it.
+                shard_payload["start_ts"] = shard_start_ns - (shard_index > 0)
                 shard_payload["end_ts"] = min(
                     end_ns,
                     shard_end_ns + lookahead_padding_ns,
@@ -763,17 +766,17 @@ class RemoteHistoricalResearchClient:
         if start is None or end is None:
             raise ValueError("remote simulation spec requires start_ns and end_ns")
 
-        job_id = _remote_simulation_job_id(payload)
+        strategy_payload = simulation_strategy_payload(simulation, payload)
+        payload["market_data_root"] = str(self.config.market_data_root)
+        job_id = _remote_simulation_job_id(payload, strategy_payload, self.config)
         remote_dir = _posix_join(str(self.config.remote_output_root), job_id)
         remote_spec_path = _posix_join(remote_dir, "simulation.json")
         remote_strategy_path = _posix_join(remote_dir, "strategy.json")
         remote_summary_path = _posix_join(remote_dir, "summary.json")
         remote_archive_path = _posix_join(remote_dir, "results.tar.gz")
-        strategy_payload = simulation_strategy_payload(simulation, payload)
         if strategy_payload is not None:
             payload["strategy_path"] = remote_strategy_path
             payload.pop("strategy", None)
-        payload["market_data_root"] = str(self.config.market_data_root)
         payload["output"] = _remote_output_dict(remote_dir, local_output.csvs)
 
         with tempfile.TemporaryDirectory(prefix="monte-remote-simulation-") as tmpdir:
@@ -877,15 +880,15 @@ class RemoteHistoricalResearchClient:
         if start is None or end is None:
             raise ValueError("remote simulation spec requires start_ns and end_ns")
 
-        job_id = _remote_simulation_job_id(payload)
+        strategy_payloads = simulation_case_strategy_payloads(simulation, payload)
+        payload["market_data_root"] = str(self.config.market_data_root)
+        job_id = _remote_simulation_job_id(payload, strategy_payloads, self.config)
         remote_dir = _posix_join(str(self.config.remote_output_root), job_id)
         remote_spec_path = _posix_join(remote_dir, "simulation.json")
         remote_summary_path = _posix_join(remote_dir, "summary.json")
         remote_archive_path = _posix_join(remote_dir, "results.tar.gz")
         remote_case_dirs = _remote_simulation_case_dirs(payload)
-        strategy_payloads = simulation_case_strategy_payloads(simulation, payload)
 
-        payload["market_data_root"] = str(self.config.market_data_root)
         for case in payload["strategy_cases"]:
             name = _simulation_case_name(case)
             remote_case_dir = _posix_join(remote_dir, remote_case_dirs[name])
@@ -1022,7 +1025,7 @@ class RemoteHistoricalResearchClient:
                     instruments=instruments,
                     start=str(_simulation_prefetch_start(payload)),
                     require_end_coverage=True,
-                    end=str(payload["end_ns"]),
+                    end=str(_simulation_prefetch_end(payload)),
                     channel=channel,
                     refresh_manifest=refresh_manifest,
                 )
@@ -1533,7 +1536,26 @@ def _remote_sampling_job_id(spec: JsonObject) -> str:
     return digest
 
 
-def _remote_simulation_job_id(spec: JsonObject) -> str:
+def _remote_simulation_job_id(
+    spec: JsonObject, strategies: Any, config: RemoteHistoricalResearchConfig
+) -> str:
+    """Name the run's folder on the host.
+
+    Runs of one instrument and window can overlap, so the name covers the whole
+    spec, the strategies it may only name by path, and the market data
+    settings passed separately to the replay command.
+    """
+    fallback_root = config.fallback_market_data_root
+    digest = canonical_json_digest(
+        {
+            "spec": spec,
+            "strategies": strategies,
+            "colo": config.colo,
+            "fallback_colos": config.fallback_colos,
+            "fallback_market_data_root": str(fallback_root) if fallback_root is not None else None,
+        },
+        15,
+    )
     simulator = spec.get("simulator")
     instrument = None
     if isinstance(simulator, dict):
@@ -1542,9 +1564,8 @@ def _remote_simulation_job_id(spec: JsonObject) -> str:
         safe_instrument = _safe_remote_name(instrument)
         return (
             f"simulation_{safe_instrument}_"
-            f"{spec.get('start_ns')}_{spec.get('end_ns')}"
+            f"{spec.get('start_ns')}_{spec.get('end_ns')}_{digest}"
         )
-    digest = canonical_json_digest(spec, 15)
     return f"simulation_{digest}"
 
 
@@ -1808,6 +1829,17 @@ def _simulation_prefetch_start(payload: JsonObject) -> int:
         return parse_timestamp_ns(init_ns)
     start_ns = parse_timestamp_ns(payload["start_ns"])
     return max(0, start_ns - _DEFAULT_SIGNAL_SAMPLING_WARMUP_NS)
+
+
+def _simulation_prefetch_end(payload: JsonObject) -> int:
+    """Return the latest timestamp strategy_simulation will read for `payload`.
+
+    Matches `replay_end_ns` in `crates/runtime/src/strategy_simulation/run.rs`:
+    a negative `fill_delta_vs_md_ms` reads that far past `end_ns`.
+    """
+    simulators = payload.get("simulators") or [payload.get("simulator") or {}]
+    lookahead_ms = max(-simulator.get("fill_delta_vs_md_ms", 0) for simulator in simulators)
+    return parse_timestamp_ns(payload["end_ns"]) + max(0, lookahead_ms) * 1_000_000
 
 
 if __name__ == "__main__":

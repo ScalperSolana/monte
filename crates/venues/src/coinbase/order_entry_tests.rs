@@ -3,7 +3,7 @@ use super::signing::CoinbaseSigner;
 use monte_core::{InstrumentId, InternalOrderId, OrderType, Side, TimeInForce, VenueOrderId};
 use monte_execution::{
     CancelOrderRequest, ExecutionVenue, OrderEvent, RejectReason, ReplaceOrderRequest,
-    SubmitOrderRequest, TimedActionLifecycle,
+    SubmitOrderRequest,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -488,19 +488,6 @@ fn wait_events(venue: &mut crate::WorkerVenue, min_count: usize) -> Vec<OrderEve
     collected
 }
 
-fn wait_timings(venue: &mut crate::WorkerVenue, min_count: usize) -> Vec<TimedActionLifecycle> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut collected = Vec::new();
-    while collected.len() < min_count && Instant::now() < deadline {
-        collected.extend(venue.poll_action_lifecycle_timestamps());
-        if collected.len() >= min_count {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    collected
-}
-
 fn submit_req(id: &str, side: Side, price: f64, qty: f64, post_only: bool) -> SubmitOrderRequest {
     SubmitOrderRequest {
         timestamp: 0,
@@ -872,25 +859,16 @@ fn every_request_is_timed_sent_or_not() {
         .expect("t-sent accepted");
     venue.cancel(cancel_req("t-sent", Some(venue_id))).unwrap();
 
-    let timings = wait_timings(&mut venue, 5);
-    assert_eq!(timings.len(), 5);
-    let mut by_id: HashMap<String, Vec<TimedActionLifecycle>> = HashMap::new();
-    for t in timings {
-        by_id
-            .entry(t.internal_order_id.as_str().to_owned())
-            .or_default()
-            .push(t);
-    }
-
-    assert_eq!(by_id["t-local"][0].timing.send_start_ts, None);
-    assert_eq!(by_id["t-rep"][0].timing.send_start_ts, None);
-    assert_eq!(by_id["t-missing"][0].timing.send_start_ts, None);
-    assert_eq!(by_id["t-sent"].len(), 2, "both submit and cancel timed");
-    for entry in &by_id["t-sent"] {
-        let start = entry.timing.send_start_ts.unwrap();
-        let done = entry.timing.send_done_ts.unwrap();
-        assert!(start <= done);
-    }
+    crate::worker::assert_timings_unordered(
+        &mut venue,
+        [
+            ("t-local", false),
+            ("t-sent", true),
+            ("t-rep", false),
+            ("t-missing", false),
+            ("t-sent", true),
+        ],
+    );
 }
 
 #[test]
@@ -989,8 +967,10 @@ fn ioc_order_and_shutdown_cancel_behave_as_expected() {
     bad_ioc.time_in_force = TimeInForce::Ioc;
     venue.submit(bad_ioc).unwrap();
 
-    // Valid IOC (post_only=false) is sent and accepted.
+    // Valid IOC (post_only=false), as `OrderManager` builds a strategy's, is
+    // sent and accepted.
     let mut good_ioc = submit_req("ioc-ok", Side::Buy, 0.025, 100.0, false);
+    good_ioc.order_type = OrderType::Ioc;
     good_ioc.time_in_force = TimeInForce::Ioc;
     venue.submit(good_ioc).unwrap();
 
@@ -1106,4 +1086,120 @@ fn recovery_advances_sequence_across_idle_heartbeats_without_reconnecting() {
         2,
         "recovery should not trigger a second spurious reconnect"
     );
+}
+
+fn sent_order() -> super::orders::CoinbaseOrders {
+    let units = super::units::MarketUnits {
+        product_id: PRODUCT_ID.into(),
+        base_currency: "MON".into(),
+        quote_currency: "USD".into(),
+        quote_increment: 0.01,
+        price_decimals: 2,
+        base_increment: 1.,
+        size_decimals: 0,
+        base_min_size: None,
+        base_max_size: None,
+        quote_min_size: None,
+        quote_max_size: None,
+    };
+    let mut orders = super::orders::CoinbaseOrders::new(INSTRUMENT.into(), units, 0, 0.);
+    orders
+        .prepare_submit(submit_req("test", Side::Buy, 1., 3., false), 0)
+        .unwrap();
+    orders
+}
+
+#[test]
+fn generated_native_recovery_history() {
+    use crate::{
+        recovery::{generated, native::Recovery},
+        worker::Stamp,
+    };
+    for schedule in generated::schedules() {
+        let mut orders = sent_order();
+        let client = orders.open_orders().pop().unwrap().1;
+        let mut recovery = Recovery::new(
+            "Coinbase",
+            tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+            false,
+        )
+        .unwrap();
+        schedule.replay_cumulative(1., |page| {
+            if page.reconnect && !orders.ledger.settled() {
+                recovery.interrupt(page);
+            }
+            let mut events = vec![];
+            for (status, total, time) in page
+                .trades()
+                .map(|id| ("OPEN", id, id))
+                .chain(page.cancellations().map(|_| ("CANCELLED", 2, 3)))
+            {
+                let row = super::orders::WsUserOrder {
+                    order_id: "O".into(),
+                    client_order_id: client.clone(),
+                    status: status.into(),
+                    cumulative_quantity: total.to_string(),
+                    avg_price: "1".into(),
+                    ..Default::default()
+                };
+                events.extend(orders.apply_order_update(&row, Stamp::Venue(time)).unwrap());
+            }
+            (
+                events.into_iter().map(|e| e.event).collect(),
+                orders.ledger.settled(),
+            )
+        });
+        assert!(recovery.live_orders_ready(&orders.ledger).unwrap());
+        assert!(
+            recovery
+                .balance(
+                    Default::default(),
+                    "MON",
+                    Ok(2.),
+                    orders.expected_base_balance(),
+                    1e-10,
+                    false
+                )
+                .unwrap()
+        );
+        recovery.drained().unwrap();
+    }
+}
+
+#[test]
+fn invalid_cumulative_quantity_cannot_change_balance_or_close_order() {
+    for quantity in ["4", "1.5", "NaN", "invalid", "-1"] {
+        let mut orders = sent_order();
+        let row = super::orders::WsUserOrder {
+            order_id: "O".into(),
+            client_order_id: orders.open_orders().pop().unwrap().1,
+            status: "CANCELLED".into(),
+            cumulative_quantity: quantity.into(),
+            ..Default::default()
+        };
+        assert!(
+            orders
+                .apply_order_update(&row, crate::worker::Stamp::Local(1))
+                .is_err()
+        );
+        assert_eq!(orders.expected_base_balance(), 0.);
+        assert!(!orders.ledger.settled());
+    }
+}
+
+#[test]
+fn late_terminal_report_cannot_add_a_fill_after_cancellation() {
+    use crate::worker::Stamp;
+    let mut orders = sent_order();
+    let mut row = super::orders::WsUserOrder {
+        order_id: "O".into(),
+        client_order_id: orders.open_orders().pop().unwrap().1,
+        status: "CANCELLED".into(),
+        cumulative_quantity: "1".into(),
+        ..Default::default()
+    };
+    orders.apply_order_update(&row, Stamp::Local(1)).unwrap();
+    row.cumulative_quantity = "2".into();
+    assert!(orders.apply_order_update(&row, Stamp::Local(2)).is_err());
+    assert_eq!(orders.expected_base_balance(), 1.);
 }

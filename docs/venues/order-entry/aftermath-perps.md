@@ -107,7 +107,10 @@ The low-level PTB builder (`calls.rs`) also exposes:
 - **Order expiration (`order_ttl_ms`):** Every order sets
   `expiration_timestamp_ms = now_ms + order_ttl_ms`. Aftermath has no on-chain
   dead-man switch, so `order_ttl_ms` bounds how long a resting quote can
-  outlive a crashed process.
+  outlive a crashed process. Aftermath stops matching an expired order but
+  leaves it on the book and emits nothing, so the worker reports it `Expired`
+  at the first checkpoint past its expiration and cancels it in its next
+  transaction.
 - **No oracle update per order:** `start_session` reads the market's two shared
   `PriceFeedStorage` objects directly (resolved automatically at startup via
   Sui GraphQL) and checks oracle freshness on chain.
@@ -134,7 +137,9 @@ startup against live chain state.
   order emits `PostedOrder` and transitions to resting.
 - **Passive (maker) fills:** Resting orders filled by other accounts arrive in
   subsequent finalized Sui checkpoints read by the worker's `CheckpointFeed`
-  subscription (`decode_checkpoint_maker_events`). Low-latency pre-checkpoint
+  subscription (`decode_checkpoint_maker_events`). A cancel or replace is
+  answered before the checkpoint with the fills that came before it, so a fill
+  can follow its order's `CancelAccepted`. Low-latency pre-checkpoint
   streaming (`AftermathExecutedFeed`) is **coming soon**.
 - **Fee schedule & RGP toxicity filter:** Default fees in `crates/venues/src/fees.rs`
   are **-0.5 bps maker (rebate)** and **4.5 bps taker** (verified against live

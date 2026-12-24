@@ -109,15 +109,11 @@ fn a_close_frame_on_one_category_ends_the_recorder() {
         &[("spot", "BTCUSDT"), ("linear", "BTCUSDT")],
         (&spot.url, &linear.url),
         None,
-        |_| {
-            let error = run_until_done(&runtime, run_from_env).expect_err("closed");
-            assert!(
-                error
-                    .to_string()
-                    .contains("Bybit spot websocket closed by the venue"),
-                "{error:#}"
-            );
-        },
+        |_| crate::test_env::assert_recorder_stops(
+            &runtime,
+            run_from_env,
+            "Bybit spot websocket closed by the venue",
+        ),
     );
 }
 
@@ -245,17 +241,16 @@ fn reloading_config_does_not_reclaim_the_archive() {
         ("ws://unused", "ws://unused"),
         None,
         |_| {
-            let config = runtime.block_on(Config::from_env()).expect("startup");
+            let (config, _) = crate::test_env::startup_and_reload(
+                || runtime.block_on(Config::from_env()),
+                |config| &config.data_dir,
+            );
             let names: Vec<&str> = config
                 .markets
                 .iter()
                 .map(|market| market.instrument_symbol.as_str())
                 .collect();
             assert_eq!(names, ["BTCUSDT", "BTCUSDTP"]);
-            crate::archive_lock::claim(&config.data_dir).expect("startup claims the archive");
-            runtime
-                .block_on(Config::from_env())
-                .expect("a config reload while this process holds the archive");
         },
     );
 }
@@ -312,21 +307,9 @@ fn live_packets_are_the_packets_replay_builds() {
             let before_ns = now_timestamp_ns().unwrap() - 60_000_000_000;
             run_until_done(&runtime, run_from_env).expect_err("closed");
             let after_ns = now_timestamp_ns().unwrap() + 60_000_000_000;
-            // The publisher writes from its own thread.
-            std::thread::sleep(Duration::from_millis(500));
 
             let instrument = monte_core::InstrumentId::from("BYBIT.DOGEUSDTP");
-            let envelopes: Vec<_> = payloads
-                .lock()
-                .unwrap()
-                .iter()
-                .filter_map(|payload| {
-                    crate::live_consume::parse_market_data_envelope(payload)
-                        .ok()
-                        .flatten()
-                })
-                .filter(|envelope| envelope.meta.instrument == instrument)
-                .collect();
+            let envelopes = crate::test_env::captured_envelopes(&payloads, instrument.as_str(), 2);
             let sequences: Vec<_> = envelopes
                 .iter()
                 .map(|envelope| envelope.meta.publisher_sequence)
@@ -406,15 +389,11 @@ fn a_silent_connection_ends_the_recorder() {
         &[("linear", "BTCUSDT")],
         ("ws://unused", &linear.url),
         Some("perp"),
-        |_| {
-            let error = run_until_done(&runtime, run_from_env).expect_err("silent");
-            assert!(
-                error
-                    .to_string()
-                    .contains("Bybit linear websocket silent for"),
-                "{error:#}"
-            );
-        },
+        |_| crate::test_env::assert_recorder_stops(
+            &runtime,
+            run_from_env,
+            "Bybit linear websocket silent for",
+        ),
     );
 }
 

@@ -801,6 +801,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
         config: &RuntimeConfig,
         shutdown_grace: Duration,
     ) -> Result<Self, CliError> {
+        crate::configure_packet_valuations(&mut runner.engine);
         runner.enable_wall_clock_lifecycle_timestamps();
         runner.engine.market_data.record_stale_order_removals();
         let clock_config = EventLoopClockConfig::from_signal_configs(&config.strategy.signals)
@@ -950,7 +951,9 @@ impl<V: LiveVenue> LiveRuntime<V> {
         {
             cycles.push(
                 self.runner
-                    .cancel_all_for_invalid_feed(now, trigger)
+                    .cancel_all_for_invalid_feed_with_trigger(now, trigger, || {
+                        Some(envelope.meta.market_data_trigger())
+                    })
                     .map_err(|error| CliError::Live(format!("{error:?}")))?,
             );
             self.record_market_cycles(&cycles);
@@ -1023,7 +1026,9 @@ impl<V: LiveVenue> LiveRuntime<V> {
         {
             cycles.push(
                 self.runner
-                    .cancel_all_for_invalid_feed(now, trigger)
+                    .cancel_all_for_invalid_feed_with_trigger(now, trigger, || {
+                        envelope.map(EnvelopeMeta::market_data_trigger)
+                    })
                     .map_err(|error| CliError::Live(format!("{error:?}")))?,
             );
         }
@@ -1041,6 +1046,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
                 runner: &mut self.runner,
                 fill_markouts: &mut self.fill_markouts,
                 action_lifecycle_timestamps,
+                envelope,
                 cycles: Vec::new(),
                 order_event_cycles: Vec::new(),
             };
@@ -1161,6 +1167,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
             runner: &mut self.runner,
             fill_markouts: &mut self.fill_markouts,
             action_lifecycle_timestamps: ActionLifecycleTimestamps::default(),
+            envelope: None,
             cycles: Vec::new(),
             order_event_cycles: Vec::new(),
         };
@@ -1177,12 +1184,17 @@ impl<V: LiveVenue> LiveRuntime<V> {
     }
 
     fn poll_venue(&mut self) -> Result<Vec<StrategyEngineOrderEventCycle>, CliError> {
-        self.runner
-            .poll_venue()
-            .inspect(|cycles| {
-                self.record_order_event_cycles(cycles);
-            })
-            .map_err(|error| CliError::Live(format!("{error:?}")))
+        // A worker failure can coincide with late fills for pruned orders.
+        // Their reconciliation details are only available in this poll.
+        let poll = self.runner.poll_venue_all();
+        match poll.errors.as_slice() {
+            [] => {
+                self.record_order_event_cycles(&poll.cycles);
+                Ok(poll.cycles)
+            }
+            [error] => Err(CliError::Live(format!("{error:?}"))),
+            errors => Err(CliError::Live(format!("{errors:?}"))),
+        }
     }
 
     fn request_shutdown_cancels(
@@ -1201,8 +1213,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
         self.runner
             .engine
             .order_manager
-            .orders()
-            .values()
+            .unordered_values()
             .filter(|order| order.is_open())
             .count()
     }
@@ -1211,8 +1222,7 @@ impl<V: LiveVenue> LiveRuntime<V> {
         self.runner
             .engine
             .order_manager
-            .orders()
-            .values()
+            .unordered_values()
             .filter(|order| order.is_open())
             .map(|order| order.instrument.clone())
             .collect()
@@ -1364,6 +1374,7 @@ struct LiveRuntimeLoopHandler<'a, V: LiveVenue> {
     runner: &'a mut LiveRunner<V>,
     fill_markouts: &'a mut strategy_control::FillMarkouts,
     action_lifecycle_timestamps: ActionLifecycleTimestamps,
+    envelope: Option<&'a EnvelopeMeta>,
     cycles: Vec<StrategyEngineCycle>,
     order_event_cycles: Vec<StrategyEngineOrderEventCycle>,
 }
@@ -1394,9 +1405,10 @@ impl<V: LiveVenue> EventLoopHandler for LiveRuntimeLoopHandler<'_, V> {
             .extend(V::on_market_data_packet(self.runner, &packet)?);
         self.cycles.push(
             self.runner
-                .on_market_data_packet_with_action_lifecycle(
+                .on_market_data_packet_with_trigger(
                     packet,
                     self.action_lifecycle_timestamps,
+                    || self.envelope.map(EnvelopeMeta::market_data_trigger),
                 )
                 .map_err(|error| CliError::Live(format!("{error:?}")))?,
         );

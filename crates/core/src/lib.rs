@@ -218,7 +218,8 @@ id_type!(SignalId, interned_id);
 id_type!(ActorId, interned_id);
 id_type!(StrategyId, interned_id);
 id_type!(OrderId, allocated_id);
-id_type!(InternalOrderId, allocated_id);
+mod internal_order_id;
+pub use internal_order_id::{InternalOrderId, OrderIdBuffer};
 id_type!(VenueOrderId, allocated_id);
 
 /// Event timestamp in nanoseconds since the Unix epoch.
@@ -234,6 +235,18 @@ pub struct Candle {
     pub low: f64,
     pub close: f64,
     pub volume: f64,
+}
+
+/// Identity of the packet driving an action, to the extent recorded by the feed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MarketDataTrigger {
+    pub exchange: String,
+    pub instrument: InstrumentId,
+    #[serde(default)]
+    pub channel: Option<String>,
+    pub publisher_session_id: Option<String>,
+    pub publisher_sequence: Option<u64>,
+    pub source_sequence: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -469,9 +482,6 @@ mod is_perp_symbol_tests {
             ("KALSHI.KXTRUMP", false),
             ("KALSHI.PERP.BTCUSDP", true),
             ("KALSHI.PERP.XRPUSDP", true),
-            // Phoenix names every market a perp, kBONK included.
-            ("PHOENIX.SOLUSDCP", true),
-            ("PHOENIX.KBONKUSDCP", true),
             ("PENDLE.143.PT_SUSDE_28JAN2027_9BF15C", false),
             ("PENDLE.143.YT_SUSDE_28JAN2027_9BF15P", false),
             ("PENDLELOB.143.PT_SUSDE_28JAN2027_9BF15C", false),
