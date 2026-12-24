@@ -172,10 +172,17 @@ default (`PHOENIX_ANCHOR_REQUEST_GAP_MS`). A rate limit hold survives restart.
 
 **Reading it.** Only a change between connected socket observations establishes
 a payment. An eligible REST observation ties the new counter to the hour.
-A step may arrive up to 60 seconds before the hour starts. A counter change
-across a gap cannot be allocated to individual hours. A zero requires an
-unbroken chain from before the hour until at least 60 seconds after both its
-start and the first observation naming it. Ambiguous hours remain unknown.
+A step for 09:00 can arrive at 08:59:00. A restart between 08:59:20 and
+08:59:50 can therefore hide that payment. A confirmed zero needs a chain
+starting **before 08:59:00** and continuing until at least 60 seconds after
+both the hour and the first observation naming it.
+
+The archive, checker and research reader track segment coverage in file
+order. A gap breaks the chain at the next socket observation, even if
+the counters match or the next file starts with a continuation flag.
+Adjacent segments keep their original continuity. Overlapping files do
+not create a hole by themselves. A change across a gap cannot be assigned
+to individual hours. If the evidence is insufficient, the hour stays unknown.
 The reader flags intervals other than 3,600 seconds as unsupported.
 
 ### Point-in-time research
@@ -187,6 +194,12 @@ changing what was known earlier. `research::pnl::funding_pnl` applies a
 payment once to a modeled signed position. Missing positions or settlements
 leave the result incomplete. This estimates the funding component of profit
 and loss. Public data cannot establish individual account settlement.
+
+For payment exports, `--from` includes the first hour start and `--to`
+excludes the last boundary. Eligibility uses the full position history,
+including positions opened before the window. The CSV, known total and
+incomplete-hour count use the same selected payments. Hours beyond the
+span covered by the supplied positions need not have a payment row.
 
 The mark archive preserves price text and mark slot, plus ticks when
 representable. A change in mark, slot of the mark or oracle price triggers
@@ -205,16 +218,17 @@ events have synthetic receive times and cannot establish live ordering.
 | --- | --- |
 | `phoenix_funding_check` | Compare hourly payments with a saved or fetched Phoenix funding overview and optional rate history. |
 | `phoenix_funding_asof` | Export per-hour answers and optional position-based payments. Use `--as-of` or `--as-of-each-hour` in backtests. Reserve `--final` for hindsight analysis. |
-| `phoenix_mark_check` | Check ordering, coverage and sampled midpoints against nearby live book images. Set both time bounds to enforce a coverage limit. |
+| `phoenix_mark_check` | Check ordering, coverage and sampled midpoints against nearby live book images from the selected recorder run only. Set both time bounds to enforce a coverage limit. |
 | `phoenix_trade_alignment` | Measure whether trades arrived before or after the corresponding book image and flag older images that followed a trade. |
 | `phoenix_hourly_reconcile` | Supply the root, exact venue symbol, UTC hour start and saved Phoenix 1h candles JSON array. Check continuous coverage through ten seconds after the hour, trade sequence gaps within the hour, duplicate IDs, price bounds, volume and quote notional. |
 
 The hourly check uses venue time for bucketing. It compares floating-point
 totals with a relative tolerance of 10⁻⁹. The number of taker orders is a
 lower bound on fills. The live event schema does not contain individual
-fill counts or exact lot totals. The [12-hour validation](./validation/phoenix-12h.md)
-describes the additional evidence available from an earlier recorder and
-the checks still needed for this version.
+fill counts or exact lot totals. The [24-hour report](./validation/phoenix-24h.md)
+covers the earlier single-connection recorder. Its [offline analysis](./validation/phoenix-24h-corrected.md)
+checks the corrected readers against that recording. The current two-connection
+setup still needs an equivalent mainnet run.
 
 ## Recording and Development
 

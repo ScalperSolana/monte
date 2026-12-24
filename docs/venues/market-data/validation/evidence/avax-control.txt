@@ -1,0 +1,2 @@
+funding-avax: market-hours 23, differing 1
+  AVAXUSDCP 1798038000: ('confirmed_zero', 'Ok') -> ('unknown:InsideGap', 'NotCompared')

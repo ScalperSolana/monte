@@ -1,0 +1,6 @@
+sample,markets,compared,mismatches,live_only,replay_only,socket_to_nats_p50_ms,socket_to_nats_p99_ms
+1,16,10759,0,0,0,0.267,0.961
+2,16,13755,0,0,0,0.235,0.922
+3,16,11645,0,0,0,0.250,0.960
+4,16,9921,0,0,0,0.279,0.980
+5,16,720,0,0,0,0.299,1.167

@@ -85,8 +85,9 @@ decimal amounts per unit. All 176 market-hours matched, including 153 nonzero an
 confirmed zero amounts. This comparison excludes partial hours and does not
 establish equality of settlement marks.
 
-Only the first 12 hours are covered. Extended results will be reported separately. Repeat the checks with case-sensitive
-symbols on the integrated build. Longer runs, additional replay samples,
-comparison with raw socket messages, spread and depth reconciliation, and
-readback of uploaded segments remain open. The original recordings are
-outside this repository, so these aggregates alone cannot reproduce the run.
+This interim report preserves the first 12 hours. The [corrected offline
+analysis](./phoenix-12h-corrected.md) explains the effect of the export
+window and the original symbol-case issue. The [24-hour report](./phoenix-24h.md)
+adds four replay samples and describes the outstanding depth comparisons,
+remote readback and validation of the two-connection recorder. The original
+recordings remain outside this repository.
