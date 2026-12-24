@@ -15,7 +15,7 @@
 
 use super::asof::{HourAnswer, State, Timeline};
 use super::source::Source;
-use crate::phoenix::archive::{Archive, Segments, Stream, funding_row};
+use crate::phoenix::archive::{Archive, FundingCoverage, Segments, Stream, funding_row};
 use crate::phoenix::check::funding::market_dir_of;
 use crate::phoenix::funding::hours::{Gap, HourRow, RowKind, read_hours};
 use crate::phoenix::funding::reading::Reading;
@@ -217,7 +217,8 @@ pub fn names_of(market: &str) -> (String, String, String) {
 
 impl FundingReader {
     /// One market's segments of the live archive under `root` (the folder
-    /// holding `phoenix/`), every row in file order. Refuses a segment
+    /// holding `phoenix/`), every row in file order. The first socket
+    /// row after a hole starts a new chain. Refuses a segment
     /// that is not the live funding stream of this instrument, a row of
     /// another symbol than its segment's definition spells (exactly:
     /// `kBONK`, not `KBONK`), and rows out of receive order, naming the
@@ -234,9 +235,12 @@ impl FundingReader {
         }
         let mut rows = Vec::new();
         let mut last: Option<(i64, String)> = None;
+        let mut coverage = FundingCoverage::default();
         for (segment, symbol) in segments {
             let file = segment.path.display().to_string();
-            for (at, row) in segment.rows(funding_row)?.into_iter().enumerate() {
+            let mut read = segment.rows(funding_row)?;
+            coverage.read(&segment, &mut read);
+            for (at, row) in read.into_iter().enumerate() {
                 if row.symbol != symbol {
                     bail!("{file}: row {at} is {}'s, not {symbol}'s", row.symbol);
                 }

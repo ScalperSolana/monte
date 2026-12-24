@@ -10,7 +10,7 @@
 //! funding file from before `chainContinues`, or with a plain `long`
 //! `slot`, reads as it was recorded.
 
-use super::funding::hours::{HourRow, RowKind};
+use super::funding::hours::{HourRow, RowKind, from_socket};
 use crate::avro_files::parse_avro_file_name;
 use anyhow::{Context, Result, bail, ensure};
 use apache_avro::Reader;
@@ -303,14 +303,64 @@ impl Archive {
     }
 
     /// One market's funding rows, every segment in order, each file's rows
-    /// in the order written (receive order): what
-    /// [`super::check::read_hours`] takes.
+    /// in the order written (receive order), read across holes in the
+    /// files as [`FundingCoverage`] says: what [`super::check::read_hours`]
+    /// takes.
     pub fn funding_rows(&self, market: &str, which: Segments) -> Result<Vec<HourRow>> {
         let mut rows = Vec::new();
+        let mut coverage = FundingCoverage::default();
         for (segment, _) in self.live_segments(Stream::Funding, market, which)? {
-            rows.extend(segment.rows(funding_row)?);
+            let mut read = segment.rows(funding_row)?;
+            coverage.read(&segment, &mut read);
+            rows.extend(read);
         }
         Ok(rows)
+    }
+}
+
+/// Where a market's funding segments, read in order, stand in the
+/// archive's coverage, so rows are never joined across a hole in the files.
+///
+/// A seed written at a rotation says its chain continues from the socket row
+/// before it, which the recorder wrote at the end of the segment before.
+/// When a segment does not start where the ones before it stopped (a file
+/// is missing, or the one before is still open), the socket row before it
+/// in the archive is another one, and equal counters on either side of the
+/// hole prove nothing about the settlements inside it. So the first socket
+/// row after a hole is read with `chainContinues` false: the change across
+/// the hole is a gap's total, and every hour that may have settled inside
+/// it is unknown. Segments that touch (each rotation names its file for its
+/// window's end, and the next starts there) read as written.
+#[derive(Clone, Debug, Default)]
+pub struct FundingCoverage {
+    /// A segment has been read.
+    started: bool,
+    /// The latest stop of the segments read; `None` once the latest read is
+    /// still open, as its coverage is not known.
+    reach: Option<i64>,
+    /// A hole was passed and no socket row has come since.
+    after_hole: bool,
+}
+
+impl FundingCoverage {
+    /// Take `segment`'s rows, read after every segment before it in order:
+    /// after a hole, its first socket row (or a later segment's, if it has
+    /// none) does not continue the chain.
+    pub fn read(&mut self, segment: &Segment, rows: &mut [HourRow]) {
+        if self.started && self.reach.is_none_or(|reach| segment.start_ns > reach) {
+            self.after_hole = true;
+        }
+        self.started = true;
+        self.reach = match (self.reach, segment.stop_ns) {
+            (Some(reach), Some(stop)) => Some(reach.max(stop)),
+            (_, stop) => stop,
+        };
+        if self.after_hole {
+            if let Some(row) = rows.iter_mut().find(|row| from_socket(row)) {
+                row.chain_continues = Some(false);
+                self.after_hole = false;
+            }
+        }
     }
 }
 

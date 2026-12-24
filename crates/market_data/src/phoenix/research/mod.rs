@@ -37,6 +37,8 @@ mod lookahead_tests;
 #[cfg(test)]
 mod mark_tests;
 #[cfg(test)]
+mod missing_segment_tests;
+#[cfg(test)]
 mod pnl_tests;
 #[cfg(test)]
 mod source_tests;

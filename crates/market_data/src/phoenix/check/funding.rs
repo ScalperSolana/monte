@@ -42,7 +42,7 @@
 //! hour compared for a market or in all, and, when a limit is given, a
 //! market whose unknown hours are a larger share than it.
 
-use super::archive::{Archive, Segments, Stream, funding_row};
+use super::archive::{Archive, FundingCoverage, Segments, Stream, funding_row};
 use super::decimal::{Exact, round_div};
 use super::{HourRow, Read, read_hours};
 use crate::phoenix::funding::reading::outside_rows;
@@ -227,11 +227,14 @@ impl MarketRows {
     pub fn from_archive(archive: &Archive, market: &str, which: Segments) -> Result<Self> {
         let mut venue_symbols = Vec::new();
         let mut rows = Vec::new();
+        let mut coverage = FundingCoverage::default();
         for (segment, symbol) in archive.live_segments(Stream::Funding, market, which)? {
             if !venue_symbols.contains(&symbol) {
                 venue_symbols.push(symbol);
             }
-            rows.extend(segment.rows(funding_row)?);
+            let mut read = segment.rows(funding_row)?;
+            coverage.read(&segment, &mut read);
+            rows.extend(read);
         }
         Ok(Self {
             market: market.to_owned(),

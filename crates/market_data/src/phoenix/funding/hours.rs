@@ -142,12 +142,17 @@ pub fn from_socket(row: &HourRow) -> bool {
 }
 
 /// Whether `row` continues the chain from the socket row `before`: a step
-/// from its counter, or a seed marked as continuing at the same counter.
+/// from its counter, or a seed marked as continuing at the same counter. A
+/// row whose `chainContinues` is false never does: the recorder writes it on
+/// the first frame after a connect or a break, and the archive reader gives
+/// it to the first socket row after a hole in the files (a step's change is
+/// then the gap's too).
 fn joined(before: &HourRow, row: &HourRow) -> bool {
-    match row.kind {
-        RowKind::CumulativeStep => row.previous == Some(before.counter),
-        _ => row.chain_continues == Some(true) && row.counter == before.counter,
-    }
+    row.chain_continues != Some(false)
+        && match row.kind {
+            RowKind::CumulativeStep => row.previous == Some(before.counter),
+            _ => row.chain_continues == Some(true) && row.counter == before.counter,
+        }
 }
 
 /// Read one market's rows, in receive order, as the documented rule reads
