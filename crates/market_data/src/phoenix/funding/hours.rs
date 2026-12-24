@@ -115,8 +115,9 @@ pub struct Read {
     pub runs: Vec<(i64, i64)>,
     /// For each confirmed zero, the receive time of the joined socket row
     /// that proves it: the first one [`ZERO_MARGIN_NS`] after both its
-    /// start and the first anchor naming it, in a run from before its
-    /// start.
+    /// start and the first anchor naming it, in a run from before the
+    /// earliest time a payment it names can be received ([`NAMING_LEAD_NS`]
+    /// before its start).
     pub zero_proofs: BTreeMap<i64, i64>,
 }
 
@@ -128,7 +129,9 @@ pub const ZERO_MARGIN_NS: i64 = 60 * NS;
 
 /// How long before an hour a step that hour names may be received: a
 /// receive clock a little behind Phoenix's. An hour names a step received
-/// from this long before it to its end, and no other.
+/// from this long before it to its end, and no other; for the same reason a
+/// zero needs joined rows from before this long before the hour, and a gap
+/// ending this long before it or later may hold its payment.
 pub const NAMING_LEAD_NS: i64 = 60 * NS;
 
 /// Whether a row came from the socket: a `CumulativeStep`, or a
@@ -168,12 +171,15 @@ fn joined(before: &HourRow, row: &HourRow) -> bool {
 /// unnamed, and the hours it may belong to (the one it was received in, and
 /// the next when it came within [`NAMING_LEAD_NS`] of it), named by an
 /// anchor or not, are unknown. An interval with no payment is a confirmed
-/// zero only when joined socket rows run from before its start to
+/// zero only when joined socket rows run from before [`NAMING_LEAD_NS`]
+/// before its start (the earliest a payment it names can be received) to
 /// [`ZERO_MARGIN_NS`] after both its start and the first anchor naming it;
 /// otherwise it is unknown. An interval any anchor gave a
 /// `fundingIntervalSeconds` other than 3,600 for is unsupported. A gap
 /// lists every hour that may have settled inside it, named by an anchor or
-/// not, each unknown.
+/// not, each unknown: every hour whose payment could be received from
+/// [`NAMING_LEAD_NS`] before it to [`ZERO_MARGIN_NS`] after it, up to and
+/// including the frame after the gap, which may carry it.
 ///
 /// An `IntervalAnchor` row without a `fundingStartIntervalTimestamp` names
 /// nothing and is passed over; the recorder writes none.
@@ -272,7 +278,10 @@ pub fn read_hours(rows: &[HourRow]) -> Read {
     }
     for (start, (first_named, hourly)) in &starts {
         let start_ns = start * NS;
-        let proof = (start_ns.max(*first_named) + ZERO_MARGIN_NS, start_ns);
+        let proof = (
+            start_ns.max(*first_named) + ZERO_MARGIN_NS,
+            start_ns - NAMING_LEAD_NS,
+        );
         let interval = if !hourly {
             Interval::Unsupported
         } else if let Some(steps) = observed.get(start) {
@@ -303,11 +312,16 @@ pub fn read_hours(rows: &[HourRow]) -> Read {
         }
     }
     for (from, to, after_ns, before_ns) in breaks {
-        let inside = |start: i64| start * NS <= before_ns && start * NS + ZERO_MARGIN_NS > after_ns;
+        // The interval's payment may be received from NAMING_LEAD_NS
+        // before it, so a gap whose later row comes then or after may hold
+        // it (that row's counter takes any change before it).
+        let inside = |start: i64| {
+            start * NS - NAMING_LEAD_NS <= before_ns && start * NS + ZERO_MARGIN_NS > after_ns
+        };
         // Hours on the grid that may have settled in the gap and that no
         // anchor named (the recorder was down, REST with it): unknown too.
         let mut hour = ((after_ns - ZERO_MARGIN_NS).div_euclid(hour_ns) + 1) * hour_ns / NS;
-        while hour * NS <= before_ns {
+        while hour * NS - NAMING_LEAD_NS <= before_ns {
             let named = read
                 .intervals
                 .range(hour..hour + ZERO_MARGIN_NS / NS)
@@ -321,7 +335,7 @@ pub fn read_hours(rows: &[HourRow]) -> Read {
         // Every start inside the gap lies in this range, and is checked
         // again by `inside`.
         let lowest = (after_ns - ZERO_MARGIN_NS).div_euclid(NS);
-        let highest = before_ns.div_euclid(NS);
+        let highest = (before_ns + NAMING_LEAD_NS).div_euclid(NS);
         let intervals = read
             .intervals
             .range(lowest..=highest.max(lowest))
@@ -348,10 +362,11 @@ pub fn read_hours(rows: &[HourRow]) -> Read {
 
 /// The receive time of the first joined socket row at or after
 /// `proof.0` in a run that began before `proof.1`: the row that proves an
-/// interval starting at `proof.1` (ns) a zero.
-fn zero_proof(runs: &[Vec<i64>], (after_ns, start_ns): (i64, i64)) -> Option<i64> {
+/// interval a zero, where `proof.1` (ns) is the earliest time a payment the
+/// interval names can be received.
+fn zero_proof(runs: &[Vec<i64>], (after_ns, from_ns): (i64, i64)) -> Option<i64> {
     runs.iter()
-        .filter(|run| run.first().is_some_and(|first| *first < start_ns))
+        .filter(|run| run.first().is_some_and(|first| *first < from_ns))
         .find_map(|run| {
             let last = *run.last()?;
             (last >= after_ns).then(|| {

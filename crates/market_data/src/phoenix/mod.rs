@@ -307,6 +307,8 @@ fn mark_schema() -> Result<&'static AvroSchema> {
 #[cfg(test)]
 mod coverage_tests;
 #[cfg(test)]
+mod early_settlement_tests;
+#[cfg(test)]
 mod retry_ack_tests;
 #[cfg(test)]
 mod stats_values_tests;

@@ -114,7 +114,8 @@ pub(super) fn read_hours_reference(rows: &[HourRow]) -> Read {
         } else if let Some(steps) = observed.get(start) {
             Interval::Observed(steps.clone())
         } else if runs.iter().any(|(first, last)| {
-            *first < start_ns && *last >= start_ns.max(first_named) + ZERO_MARGIN_NS
+            *first < start_ns - NAMING_LEAD_NS
+                && *last >= start_ns.max(first_named) + ZERO_MARGIN_NS
         }) {
             Interval::ConfirmedZero
         } else {
@@ -140,11 +141,13 @@ pub(super) fn read_hours_reference(rows: &[HourRow]) -> Read {
         }
     }
     for (from, to, after_ns, before_ns) in breaks {
-        let inside = |start: i64| start * NS <= before_ns && start * NS + ZERO_MARGIN_NS > after_ns;
+        let inside = |start: i64| {
+            start * NS - NAMING_LEAD_NS <= before_ns && start * NS + ZERO_MARGIN_NS > after_ns
+        };
         // Hours on the grid that may have settled in the gap and that no
         // anchor named (the recorder was down, REST with it): unknown too.
         let mut hour = ((after_ns - ZERO_MARGIN_NS).div_euclid(hour_ns) + 1) * hour_ns / NS;
-        while hour * NS <= before_ns {
+        while hour * NS - NAMING_LEAD_NS <= before_ns {
             let named = read
                 .intervals
                 .range(hour..hour + ZERO_MARGIN_NS / NS)
