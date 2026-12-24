@@ -19,7 +19,9 @@
 //! the run of touching events segments that covers the row's receive time:
 //! after a hole (a restart), neither an image from before it nor the new
 //! run's first image, which can be keyed a slot or two before the old run's
-//! last stats frame, stands for the other run's book.
+//! last stats frame, stands for the other run's book. The images received
+//! within 1.5 s that the classes below compare with are that run's too: an
+//! image of another run, however close in time, explains nothing.
 //!
 //! - **equal**;
 //! - **leads**: equal to the mid of an image received within 1.5 s after
@@ -538,11 +540,18 @@ pub fn check_market(input: &MarketInput, options: &Options) -> MarketReport {
                 if next_of(index).is_some_and(|next| images[next].halves == stats) {
                     counts.equal_to_next_image += 1;
                 }
-                let near = &by_time[by_time
+                // Only the row's own run of segments can explain it: an
+                // image of another recorder run, however close in time, is
+                // another run's book.
+                let near: Vec<(i64, i128, usize, (i64, i32))> = by_time[by_time
                     .partition_point(|(at, ..)| *at < row.received_ns - NEAR_NS)
-                    ..by_time.partition_point(|(at, ..)| *at <= row.received_ns + NEAR_NS)];
-                let after = |(at, _, image_chain, image_key): &(i64, i128, usize, (i64, i32))| {
-                    *at > row.received_ns || (*image_chain == chain && *image_key > key)
+                    ..by_time.partition_point(|(at, ..)| *at <= row.received_ns + NEAR_NS)]
+                    .iter()
+                    .filter(|(_, _, image_chain, _)| *image_chain == chain)
+                    .copied()
+                    .collect();
+                let after = |(at, _, _, image_key): &(i64, i128, usize, (i64, i32))| {
+                    *at > row.received_ns || *image_key > key
                 };
                 if near.iter().any(|image| image.1 == stats && after(image)) {
                     Class::Leads

@@ -636,3 +636,116 @@ fn kbonk_rows_are_checked_against_the_definitions_venue_symbol() {
         report.problems
     );
 }
+
+/// Two recorder runs whose events segments are 300 ms apart (a quick
+/// restart): the old run's segment stops at 50 s, the new run's starts at
+/// 50.3 s, each with these images. The mark segment covers both.
+fn two_runs(rows: Vec<MarkRecord>, old: Vec<Image>, new: Vec<Image>) -> MarketInput {
+    let mut input = market(rows, Vec::new());
+    input.events = vec![
+        SegmentRows {
+            header: header("events", 0, 50),
+            rows: old,
+        },
+        SegmentRows {
+            header: Header {
+                start_ns: NOON + 50_300 * MS,
+                ..header("events", 60, 900)
+            },
+            rows: new,
+        },
+    ];
+    input
+}
+
+/// A row of the old run whose newest image differs, and the new run's first
+/// image, received 900 ms after it (and keyed a slot before it, as a new
+/// run's first image can be), has the row's mid: another run's book does
+/// not explain the row, so it is unexplained, not leading. The same image
+/// in the row's own run explains it.
+#[test]
+fn another_runs_later_image_does_not_make_a_row_lead() {
+    let rows = vec![row(49_500, 190, "58.12")];
+    let old = vec![image(49_000, 185, 58.10, 58.12)];
+    let new = vec![image(50_400, 189, 58.11, 58.13)];
+    let report = run(&two_runs(rows.clone(), old.clone(), new));
+    assert_eq!(
+        (report.counts.leads, report.counts.unexplained),
+        (0, 1),
+        "{report:#?}"
+    );
+
+    let mut same = old;
+    same.push(image(50_000 - 100, 191, 58.11, 58.13));
+    let report = run(&two_runs(rows, same, Vec::new()));
+    assert_eq!((report.counts.leads, report.counts.unexplained), (1, 0));
+}
+
+/// A row of the new run whose newest image differs, and an image of the old
+/// run received 800 ms before it with the row's mid: the old run's book does
+/// not make the row lag; it is unexplained. An older image of its own run
+/// does.
+#[test]
+fn another_runs_earlier_image_does_not_make_a_row_lag() {
+    let rows = vec![row(50_600, 200, "58.11")];
+    let old = vec![image(49_800, 199, 58.10, 58.12)];
+    let new = vec![image(50_400, 195, 58.12, 58.14)];
+    let report = run(&two_runs(rows.clone(), old, new.clone()));
+    assert_eq!(
+        (report.counts.lags, report.counts.unexplained),
+        (0, 1),
+        "{report:#?}"
+    );
+
+    let mut own = vec![image(50_350, 194, 58.10, 58.12)];
+    own.extend(new);
+    let report = run(&two_runs(rows, Vec::new(), own));
+    assert_eq!((report.counts.lags, report.counts.unexplained), (1, 0));
+}
+
+/// A row of the new run between its own run's image (below) and an image of
+/// the old run (above): only its own run's images bound it, so it is
+/// unexplained, not intermediate. Two images of its own run around it make
+/// it intermediate.
+#[test]
+fn another_runs_image_does_not_make_a_row_intermediate() {
+    let rows = vec![row(50_600, 200, "58.12")];
+    let old = vec![image(49_800, 199, 58.13, 58.15)];
+    let new = vec![image(50_400, 195, 58.09, 58.11)];
+    let report = run(&two_runs(rows.clone(), old, new.clone()));
+    assert_eq!(
+        (report.counts.intermediate, report.counts.unexplained),
+        (0, 1),
+        "{report:#?}"
+    );
+
+    let mut own = new;
+    own.push(image(51_000, 205, 58.13, 58.15));
+    let report = run(&two_runs(rows, Vec::new(), own));
+    assert_eq!(
+        (report.counts.intermediate, report.counts.unexplained),
+        (1, 0)
+    );
+}
+
+/// Just after a restart, a row with no image of its own run at or before its
+/// key is not compared (no image before), whatever the old run's images
+/// say; once its run's first image shows another mid, the next row, whose
+/// mid only the old run's last image (1.5 s before it) shows, is
+/// unexplained: the mismatch stays visible.
+#[test]
+fn a_restart_with_no_image_of_its_own_run_stays_visible() {
+    let rows = vec![row(50_500, 200, "58.11"), row(51_500, 210, "58.11")];
+    let old = vec![image(50_000, 199, 58.10, 58.12)];
+    let new = vec![image(51_000, 205, 58.20, 58.22)];
+    let report = run(&two_runs(rows, old, new));
+    assert_eq!(
+        (
+            report.counts.no_image_before,
+            report.counts.unexplained,
+            report.counts.compared()
+        ),
+        (1, 1, 1),
+        "{report:#?}"
+    );
+}
